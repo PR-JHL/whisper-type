@@ -1,0 +1,350 @@
+{
+ "bench-local-normal-noitn": {
+  "engine": "sensevoice",
+  "overall_cer": 0.0783,
+  "n": 50,
+  "elapsed_s": 7.08,
+  "audio_s": 182.48,
+  "rtf": 0.039,
+  "avg_s_per_sent": 0.142,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.0053
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.1028
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.0339
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.1623
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ },
+ "bench-local-normal-whisper-small": {
+  "engine": "whisper",
+  "overall_cer": 0.1566,
+  "n": 50,
+  "elapsed_s": 73.57,
+  "audio_s": 182.48,
+  "rtf": 0.403,
+  "avg_s_per_sent": 1.471,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.0211
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.1542
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.0932
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.3766
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ },
+ "bench-local-normal": {
+  "engine": "sensevoice",
+  "overall_cer": 0.1273,
+  "n": 50,
+  "elapsed_s": 6.99,
+  "audio_s": 182.48,
+  "rtf": 0.038,
+  "avg_s_per_sent": 0.14,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.0158
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.1067
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.0339
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.3701
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ },
+ "bench-local-whisper-noitn": {
+  "engine": "sensevoice",
+  "overall_cer": 0.1622,
+  "n": 50,
+  "elapsed_s": 6.82,
+  "audio_s": 180.82,
+  "rtf": 0.038,
+  "avg_s_per_sent": 0.136,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.0684
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.2134
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.1356
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.2143
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ },
+ "bench-local-whisper-snr+0-whisper-small": {
+  "engine": "whisper",
+  "overall_cer": 0.779,
+  "n": 50,
+  "elapsed_s": 72.54,
+  "audio_s": 96.45,
+  "rtf": 0.752,
+  "avg_s_per_sent": 1.451,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.6842
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.8261
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.7458
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.8442
+   }
+  },
+  "empty": 15,
+  "short_le3": 5
+ },
+ "bench-local-whisper-snr+0": {
+  "engine": "sensevoice",
+  "overall_cer": 0.6993,
+  "n": 50,
+  "elapsed_s": 4.09,
+  "audio_s": 96.45,
+  "rtf": 0.042,
+  "avg_s_per_sent": 0.082,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.6053
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.7352
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.5847
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.8442
+   }
+  },
+  "empty": 0,
+  "short_le3": 20
+ },
+ "bench-local-whisper-snr+10-whisper-small": {
+  "engine": "whisper",
+  "overall_cer": 0.4266,
+  "n": 50,
+  "elapsed_s": 74.19,
+  "audio_s": 167.08,
+  "rtf": 0.444,
+  "avg_s_per_sent": 1.484,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.3579
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.4269
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.4407
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.5
+   }
+  },
+  "empty": 1,
+  "short_le3": 0
+ },
+ "bench-local-whisper-snr+10": {
+  "engine": "sensevoice",
+  "overall_cer": 0.3357,
+  "n": 50,
+  "elapsed_s": 6.47,
+  "audio_s": 167.08,
+  "rtf": 0.039,
+  "avg_s_per_sent": 0.129,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.2737
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.332
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.2373
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.4935
+   }
+  },
+  "empty": 0,
+  "short_le3": 1
+ },
+ "bench-local-whisper-snr-5-whisper-small": {
+  "engine": "whisper",
+  "overall_cer": 0.8965,
+  "n": 50,
+  "elapsed_s": 127.7,
+  "audio_s": 183.93,
+  "rtf": 0.694,
+  "avg_s_per_sent": 2.554,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.9053
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.8933
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.8898
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.8961
+   }
+  },
+  "empty": 5,
+  "short_le3": 2
+ },
+ "bench-local-whisper-snr-5": {
+  "engine": "sensevoice",
+  "overall_cer": 0.6979,
+  "n": 50,
+  "elapsed_s": 6.87,
+  "audio_s": 183.93,
+  "rtf": 0.037,
+  "avg_s_per_sent": 0.137,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.7316
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.6957
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.6356
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.7078
+   }
+  },
+  "empty": 0,
+  "short_le3": 3
+ },
+ "bench-local-whisper-whisper-small": {
+  "engine": "whisper",
+  "overall_cer": 0.3329,
+  "n": 50,
+  "elapsed_s": 73.94,
+  "audio_s": 180.82,
+  "rtf": 0.409,
+  "avg_s_per_sent": 1.479,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.2474
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.3202
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.3136
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.474
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ },
+ "bench-local-whisper": {
+  "engine": "sensevoice",
+  "overall_cer": 0.207,
+  "n": 50,
+  "elapsed_s": 6.98,
+  "audio_s": 180.82,
+  "rtf": 0.039,
+  "avg_s_per_sent": 0.14,
+  "categories": {
+   "日常": {
+    "n": 15,
+    "micro_cer": 0.0789
+   },
+   "DSH": {
+    "n": 15,
+    "micro_cer": 0.2016
+   },
+   "人名地名": {
+    "n": 10,
+    "micro_cer": 0.1525
+   },
+   "数字标点": {
+    "n": 10,
+    "micro_cer": 0.4156
+   }
+  },
+  "empty": 0,
+  "short_le3": 0
+ }
+}
