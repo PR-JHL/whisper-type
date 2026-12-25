@@ -5,16 +5,26 @@ description = "气声输入：按住热键小声说，松开把文字送进当�
 requires-python = ">=3.10"
 dependencies = [
     "faster-whisper==1.2.1",
+    # ctranslate2 4.9.0 在部分 Windows/Anaconda 环境加载模型会崩，锁 4.5.0
     "ctranslate2==4.5.0",
-    "sounddevice>=0.4.6",
-    "pynput>=1.7.6",
-    "pyperclip>=1.8.2",
+    "sherpa-onnx==2.0.3",
+    "huggingface_hub==1.33.0",
     "numpy>=1.24",
     "scipy>=1.10",
+    "sounddevice>=0.4.6",
+    "pyperclip>=1.8.2",
+    "pynput>=1.7.6; sys_platform == 'win32'",
+    "pycaw>=20240210; sys_platform == 'win32'",
+    # tools/ 评测与合成脚本
+    "websocket-client==1.9.0",
+    "requests==2.34.2",
+    "PyYAML==6.0.3",
+    # matplotlib 3.11 起要求 Python>=3.11，这里选仍支持 3.10 的最后一个小版本
+    "matplotlib==3.10.9",
 ]
 
 [project.optional-dependencies]
-doctor = ["pycaw>=20240210"]
+doctor = ["pycaw>=20240210; sys_platform == 'win32'"]
 test = ["pytest>=7"]
 
 [project.scripts]

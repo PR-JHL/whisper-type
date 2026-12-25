@@ -1,10 +1,20 @@
+# 运行时（Python >=3.10）
 # 注意：ctranslate2 4.9.0 在部分 Windows/Anaconda 环境加载模型会直接崩溃，
 # 这里锁 4.5.0（实测可用）。升级前先跑 `python -m whispertype doctor --asr`。
 faster-whisper==1.2.1
 ctranslate2==4.5.0
-sounddevice>=0.4.6
-pynput>=1.7.6
-pyperclip>=1.8.2
-pycaw>=20240210
+sherpa-onnx==2.0.3          # 默认识别引擎 SenseVoiceSmall（ONNX int8）
+huggingface_hub==1.33.0     # whisper / SenseVoice 模型下载
 numpy>=1.24
 scipy>=1.10
+sounddevice>=0.4.6
+pyperclip>=1.8.2
+# 全局热键与 Windows 音量控制只在 Windows 上可用；加 marker 让 Linux/CI 也能干净安装
+pynput>=1.7.6; sys_platform == "win32"
+pycaw>=20240210; sys_platform == "win32"
+
+# 工具链（tools/ 评测与合成脚本）
+websocket-client==1.9.0     # tools/synth_whisper.py（百炼 TTS WebSocket）
+requests==2.34.2            # tools/ 下载与 HTTP 接口
+PyYAML==6.0.3               # tools/synth_whisper.py 读 DSH 凭据
+matplotlib==3.10.9          # tools/ 出图（3.11 起要求 Python>=3.11，会挡住 3.10）

@@ -35,16 +35,59 @@ def _cfg(args) -> Config:
     return cfg.merged(**overrides)
 
 
+def _dep_status(import_name: str, dist_name: str | None = None) -> tuple[str | None, str | None]:
+    """返回 (发行包版本, 导入错误)。没装 -> (None, None)；装了但导入失败 -> (版本, 错误)。"""
+    dist = dist_name or import_name
+    try:
+        from importlib.metadata import version
+
+        ver: str | None = version(dist)
+    except Exception:
+        ver = None
+    try:
+        __import__(import_name)
+    except Exception as e:
+        return ver, str(e)[:70]
+    return ver or getattr(sys.modules.get(import_name), "__version__", "ok"), None
+
+
+# 直接依赖清单：(import 名, 发行包名, 用途)。和 requirements.txt 一一对应。
+_DIRECT_DEPS = (
+    ("numpy", "numpy", ""),
+    ("scipy", "scipy", ""),
+    ("sounddevice", "sounddevice", "录音"),
+    ("sherpa_onnx", "sherpa-onnx", "默认引擎 SenseVoice"),
+    ("huggingface_hub", "huggingface_hub", "模型下载"),
+    ("faster_whisper", "faster-whisper", "可选引擎 whisper"),
+    ("ctranslate2", "ctranslate2", "whisper 后端（锁 4.5.0）"),
+    ("pynput", "pynput", "全局热键（仅 Windows）"),
+    ("websocket", "websocket-client", "tools/ 合成气声"),
+    ("requests", "requests", "tools/"),
+    ("yaml", "PyYAML", "tools/ 读凭据"),
+    ("matplotlib", "matplotlib", "tools/ 出图"),
+    ("pytest", "pytest", "单元测试"),
+)
+
+
 def cmd_doctor(args) -> None:
     import platform
 
     print(f"Python      {platform.python_version()} ({sys.executable})")
-    for mod in ("faster_whisper", "ctranslate2", "sounddevice", "pynput"):
-        try:
-            m = __import__(mod)
-            print(f"{mod:<12}{getattr(m, '__version__', 'ok')}")
-        except Exception as e:
-            print(f"{mod:<12}缺失（{e}）")
+    missing = []
+    for mod, dist, note in _DIRECT_DEPS:
+        ver, err = _dep_status(mod, dist)
+        if ver is None:
+            missing.append(dist)
+            print(f"{dist:<18}{'缺失':<10}{note}")
+        elif err:
+            print(f"{dist:<18}{ver + '（导入失败）':<10}{err}")
+        else:
+            print(f"{dist:<18}{ver:<10}{note}")
+    if missing:
+        print(f"缺依赖      {', '.join(missing)} -> pip install -r requirements.txt")
+    ct2, _ = _dep_status("ctranslate2", "ctranslate2")
+    if ct2 not in (None, "4.5.0"):
+        print("⚠ ctranslate2 版本不是 4.5.0，升级前先跑 `doctor --asr` 验证")
 
     from .config import MODELS_DIR
 
