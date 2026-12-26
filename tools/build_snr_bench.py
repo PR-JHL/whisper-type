@@ -141,6 +141,28 @@ def parse_sources(specs: list[str]) -> dict[str, Path]:
     return out
 
 
+def load_noise_bank(specs: dict[str, Path]) -> dict[str, list[Path]]:
+    """真实录音噪声（空录/环境声）按目录收集，作为留出噪声。"""
+    bank: dict[str, list[Path]] = {}
+    for name, d in specs.items():
+        files = sorted(p for p in Path(d).expanduser().glob("*.wav"))
+        if not files:
+            raise SystemExit(f"噪声目录 {d} 下没有 WAV")
+        bank[name] = files
+    return bank
+
+
+def real_noise(files: list[Path], n: int, sr: int, sid: str, seed: int) -> tuple[np.ndarray, str]:
+    """从真实噪声库里按 (句子, 种子) 稳定挑一段，循环补齐到语音长度。"""
+    f = files[zlib.crc32(f"{sid}|{seed}".encode()) % len(files)]
+    rec = audio.load_wav(f)
+    x = audio.resample_to(rec.samples, rec.samplerate, sr)
+    if len(x) == 0:
+        x = np.zeros(n, dtype=np.float32)
+    x = np.tile(x, int(np.ceil(n / len(x))))[:n]
+    return x / (float(np.sqrt(np.mean(x ** 2))) + 1e-12), f.name
+
+
 def build(
     out_dir: Path,
     sources: dict[str, Path],
@@ -148,12 +170,17 @@ def build(
     seeds: tuple[int, ...] = SEEDS,
     limit: int = 0,
     overwrite: bool = False,
+    noise_dirs: dict[str, Path] | None = None,
 ) -> Path:
     """构建数据集，返回 manifest.jsonl 路径。"""
     rows = load_manifest_tsv()
     if limit:
         rows = rows[:limit]
-    noises = [(n, "tuning") for n in NOISE_TUNING] + [(n, "holdout") for n in NOISE_HOLDOUT]
+    bank = load_noise_bank(noise_dirs or {})
+    # (key, split, 显示名, 真实噪声文件列表)；真实录音噪声按留出噪声处理
+    noises = [(n, "tuning", n, None) for n in NOISE_TUNING]
+    noises += [(n, "holdout", n, None) for n in NOISE_HOLDOUT]
+    noises += [(n, "holdout", n, files) for n, files in bank.items()]
     out_dir = Path(out_dir)
     manifest_path = out_dir / "manifest.jsonl"
 
@@ -167,16 +194,22 @@ def build(
                 continue
             rec = audio.load_wav(wav)
             speech = audio.resample_to(rec.samples, rec.samplerate, SR)
-            for noise_name, split in noises:
+            for noise_name, split, display, files in noises:
                 for snr_db in snrs:
                     for seed in seeds:
+                        noise_file = None
+                        if files:
+                            noise, noise_file = real_noise(files, len(speech), SR, sid, seed)
+                            key = f"{display}_{Path(noise_file).stem}"
+                        else:
+                            noise = make_noise(display, len(speech), SR, seed)
+                            key = display
                         rel = (
-                            Path("wav") / source / noise_name
+                            Path("wav") / source / key
                             / f"snr{snr_db:+d}" / f"seed{seed}" / f"{sid}.wav"
                         )
                         dst = out_dir / rel
                         if overwrite or not dst.exists():
-                            noise = make_noise(noise_name, len(speech), SR, seed)
                             dst.parent.mkdir(parents=True, exist_ok=True)
                             audio.save_wav(dst, mix_at_snr(speech, SR, noise, snr_db), SR)
                         records.append({
@@ -185,7 +218,8 @@ def build(
                             "ref": ref,
                             "wav": str(rel),
                             "source": source,
-                            "noise": noise_name,
+                            "noise": display,
+                            "noise_file": noise_file,
                             "noise_split": split,
                             "snr_db": snr_db,
                             "seed": seed,
@@ -204,7 +238,8 @@ def build(
         "sr": SR,
         "snr_db": list(snrs),
         "seeds": list(seeds),
-        "noise": {"tuning": list(NOISE_TUNING), "holdout": list(NOISE_HOLDOUT)},
+        "noise": {"tuning": list(NOISE_TUNING), "holdout": list(NOISE_HOLDOUT),
+                  "real": {k: [p.name for p in v] for k, v in bank.items()}},
         "snr_basis": "语音活动帧 RMS（20ms 帧，噪声底 +10dB 以上）",
         "sources": {k: str(v) for k, v in sources.items()},
         "items": len(records),
@@ -223,6 +258,8 @@ def main() -> None:
     ap.add_argument("--out", required=True, help="输出目录")
     ap.add_argument("--source", action="append", default=[], metavar="name=dir",
                     help="源 WAV 目录，可多次给：normal=... whisper=...")
+    ap.add_argument("--noise-dir", action="append", default=[], metavar="name=dir",
+                    help="真实录音噪声目录（空录/环境声），作为留出噪声；可多次给")
     ap.add_argument("--snr", default=",".join(str(s) for s in SNRS), help="逗号分隔的 SNR dB")
     ap.add_argument("--seeds", default=",".join(str(s) for s in SEEDS), help="逗号分隔的噪声种子")
     ap.add_argument("--limit", type=int, default=0, help="只用前 N 句")
@@ -236,6 +273,7 @@ def main() -> None:
         seeds=tuple(int(x) for x in args.seeds.split(",") if x.strip()),
         limit=args.limit,
         overwrite=args.overwrite,
+        noise_dirs=parse_sources(args.noise_dir) if args.noise_dir else None,
     )
 
 

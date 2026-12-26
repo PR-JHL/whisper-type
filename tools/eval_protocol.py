@@ -436,6 +436,8 @@ def render_md(payload: dict, max_detail: int) -> str:
         for s in silence[:max_detail]:
             L.append(f"| {s['id']} | {s['excluded_reason'] or '空识别'} | {s['ref']} | "
                      f"{s['hyp'] or '（空）'} |")
+        if len(silence) > max_detail:
+            L.append(f"\n（共 {len(silence)} 条，这里只列前 {max_detail} 条，全量见 JSON）")
     else:
         L.append("（本批次没有静音参考或空识别样本）")
 
@@ -453,16 +455,6 @@ def render_md(payload: dict, max_detail: int) -> str:
 # ---------------------------------------------------------------- 主流程
 
 
-def parse_dirs(specs: list[str]) -> dict[str, Path]:
-    out = {}
-    for s in specs:
-        if "=" not in s:
-            raise SystemExit(f"--wav-dir 需要 label=dir 形式，收到 {s!r}")
-        k, v = s.split("=", 1)
-        out[k] = Path(v).expanduser()
-    return out
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description="Phase 0 评测协议（冻结口径 + 一条命令出报告）")
     ap.add_argument("--manifest", help="数据集 manifest.jsonl")
@@ -472,6 +464,8 @@ def main() -> None:
     ap.add_argument("--dataset-out", help="--build 的输出目录")
     ap.add_argument("--source", action="append", default=[], metavar="name=dir",
                     help="--build 的源 WAV 目录，可多次给")
+    ap.add_argument("--noise-dir", action="append", default=[], metavar="name=dir",
+                    help="--build 的真实录音噪声目录（作为留出噪声）")
     ap.add_argument("--build-limit", type=int, default=0, help="--build 只用前 N 句")
     ap.add_argument("--snr", default="-5,0,5,10,20")
     ap.add_argument("--seeds", default="0,1,2")
@@ -486,7 +480,15 @@ def main() -> None:
     ap.add_argument("--max-detail", type=int, default=15)
     ap.add_argument("--json-out")
     ap.add_argument("--md-out")
+    ap.add_argument("--from-json", help="只按已有 JSON 重渲染 MD（不重新识别）")
     args = ap.parse_args()
+
+    if args.from_json:
+        payload = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        md_out = Path(args.md_out or Path(args.from_json).with_suffix(".md"))
+        md_out.write_text(render_md(payload, args.max_detail), encoding="utf-8")
+        print(f"报告：{md_out}")
+        return
 
     if args.build:
         if not args.dataset_out:
@@ -499,6 +501,7 @@ def main() -> None:
             snrs=tuple(int(x) for x in args.snr.split(",") if x.strip()),
             seeds=tuple(int(x) for x in args.seeds.split(",") if x.strip()),
             limit=args.build_limit,
+            noise_dirs=parse_sources(args.noise_dir) if args.noise_dir else None,
         )
         if args.manifest and Path(args.manifest) != manifest:
             print(f"[eval] 注意：--build 产出 {manifest}，忽略 --manifest {args.manifest}")

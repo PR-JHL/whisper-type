@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "whispertype"
 version = "0.1.0"
@@ -29,6 +33,10 @@ test = ["pytest>=7"]
 
 [project.scripts]
 whispertype = "whispertype.cli:main"
+
+# 仓库是 flat-layout，data/ baseline/ 不是包；显式声明避免 setuptools 自动发现报错
+[tool.setuptools]
+packages = ["whispertype"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
