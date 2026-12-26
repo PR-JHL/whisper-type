@@ -28,6 +28,7 @@ def _cfg(args) -> Config:
         "compute_device": getattr(args, "compute_device", None),
         "compute_type": getattr(args, "compute_type", None),
         "mode": "toggle" if getattr(args, "toggle", False) else None,
+        "vad_mode": getattr(args, "vad_mode", None),
         "inject": False if getattr(args, "no_inject", False) else None,
         "hud": False if getattr(args, "no_hud", False) else None,
         "llm_enabled": True if getattr(args, "llm", False) else None,
@@ -99,7 +100,8 @@ def cmd_doctor(args) -> None:
     print(f"模型缓存    {MODELS_DIR}: {', '.join(snaps) if snaps else '空（首次运行会下载）'}")
 
     cfg = Config.load()
-    print(f"配置        {CONFIG_PATH}  model={cfg.model} hotkey={cfg.hotkey} mode={cfg.mode}")
+    print(f"配置        {CONFIG_PATH}  model={cfg.model} hotkey={cfg.hotkey} "
+          f"mode={cfg.mode} vad={cfg.vad_mode}")
 
     try:
         default = audio.default_input_index()
@@ -360,6 +362,7 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--out", default="mic-check.wav")
     m.add_argument("--asr", action="store_true", help="顺便识别一次")
     m.add_argument("--model")
+    m.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"])
     m.set_defaults(func=cmd_mic_check)
 
     t = sub.add_parser("transcribe", help="识别一个 WAV，或现场录一段")
@@ -370,6 +373,7 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--language")
     t.add_argument("--compute-device", choices=["auto", "cpu", "cuda"])
     t.add_argument("--compute-type")
+    t.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"])
     t.add_argument("--ref", help="参考文本，用来算 CER")
     t.set_defaults(func=cmd_transcribe, no_inject=True)
 
@@ -388,6 +392,8 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--hotkey")
     r.add_argument("--compute-device", choices=["auto", "cpu", "cuda"])
     r.add_argument("--compute-type")
+    r.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"],
+                   help="端点裁剪策略（默认 adaptive，可回退 energy/none）")
     r.add_argument("--toggle", action="store_true", help="按一下开始/再按结束")
     r.add_argument("--no-inject", action="store_true", help="只识别不输入")
     r.add_argument("--no-hud", action="store_true", help="不开小窗口，只在控制台输出")

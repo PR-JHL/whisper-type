@@ -18,7 +18,8 @@ class Config:
     device: int | None = None  # sounddevice 输入设备索引；None = 系统默认
     samplerate: int | None = None  # None = 设备默认（通常是 48000）
     target_dbfs: float = -20.0  # 归一化到多少 dBFS
-    vad_margin_db: float = 10.0  # 高出噪声底多少 dB 算说话
+    vad_margin_db: float = 10.0  # 高出噪声底多少 dB 算说话（energy 模式）
+    vad_mode: str = "adaptive"  # none / energy / adaptive / silero；S2 A/B 后默认 adaptive
     min_utterance: float = 0.25  # 短于这个秒数丢弃
 
     # 识别

@@ -1,27 +1,27 @@
-"""Phase 0 S0 评测协议：一条命令产出冻结口径的报告。
+"""Phase 0 S0/S2 评测协议：一条命令出分层报告（多 VAD 策略 A/B）。
 
 口径（协议 phase0-v1，改动必须升版本号）：
 - 归一化：两侧都走 whispertype.metrics.normalize（去中英标点/空白、ASCII 小写），
   不做数字/ITN 映射；ITN 固定关闭（--itn 才会打开，且写进报告）。
 - 静音样本：参考为空的样本单列并剔除出 CER 汇总；空识别（hyp 为空）仍计入 CER
-  （按删除算），同时单列统计。
-- VAD：固定 whispertype.audio.prepare -> vad.trim(margin=10dB, pad=0.12s, floor=-55dBFS)，
-  记录每句裁剪比例和「VAD 判无语音」次数。
+  （按删除算），同时单列统计。纯噪/数字静音另算「误出字率」。
+- VAD：可切 none / energy / adaptive / silero 四种策略；none 是**评测参考口径**
+  （不受 VAD 干扰），产品口径默认 energy，A/B 后建议 adaptive。
 - 指标：CER（按字汇总）+ 替换/删除/插入、P50/P95 延迟、RTF、峰值 RSS、版本与模型指纹。
 - 确定性：同一 WAV 重复 N 次（默认 3），CER 极差门限 0.3 pt。
 
 一条命令（缺失数据集时自动构建）：
     python tools/eval_protocol.py --build \
-        --dataset-out /home/trae/whisper-phase0/ds \
-        --source normal=/home/trae/whisper-baseline/bench-local-normal \
-        --source whisper=/home/trae/whisper-baseline/bench-local-whisper \
-        --build-limit 12 --repeat 3 \
-        --json-out baseline/results_phase0/snr_multinoise.json \
-        --md-out baseline/results_phase0/snr_multinoise.md
+        --dataset-out /home/trae/whisper-phase0/ds10 \
+        --source normal=.../bench-local-normal --source whisper=.../bench-local-whisper \
+        --build-limit 10 --repeat 3 --include-silence
 
-评测已有 WAV 目录（ref 取自 data/bench_zh.tsv）：
-    python tools/eval_protocol.py --wav-dir normal=.../bench-local-normal \
-        --wav-dir whisper=.../bench-local-whisper --repeat 3
+只跑 A/B（已有数据集）：
+    python tools/eval_protocol.py --manifest .../manifest.jsonl \
+        --vad-modes none,energy,adaptive,silero --repeat 3
+
+只重渲染报告（不重新识别）：
+    python tools/eval_protocol.py --from-json result.json --md-out result.md
 """
 
 from __future__ import annotations
@@ -48,6 +48,8 @@ from whispertype.metrics import NORMALIZE_VERSION, normalize, report  # noqa: E4
 from whispertype.textproc import clean  # noqa: E402
 
 PROTOCOL = "phase0-v1"
+VAD_MODES = ("none", "energy", "adaptive", "silero")
+REFERENCE_MODE = "none"
 CER_RANGE_GATE_PT = 0.3
 DEFAULT_OUT = ROOT / "baseline" / "results_phase0"
 
@@ -117,6 +119,10 @@ def model_fingerprint(cfg: Config) -> dict:
         from whispertype.sensevoice import model_dir
 
         path = model_dir() / "model.int8.onnx"
+    return file_fingerprint(path)
+
+
+def file_fingerprint(path: Path | None) -> dict:
     if path is None or not path.exists():
         return {"path": str(path) if path else None, "sha256": None, "size_mb": None}
     h = hashlib.sha256()
@@ -154,6 +160,7 @@ def items_from_manifest(path: Path, limit: int) -> list[dict]:
         r.setdefault("noise", None)
         r.setdefault("noise_split", None)
         r.setdefault("seed", None)
+        r.setdefault("silence", False)
         items.append(r)
     if not limit:
         return items
@@ -190,7 +197,7 @@ def items_from_dirs(specs: list[str], limit: int) -> list[dict]:
                 items.append({
                     "id": sid, "ref": ref, "wav_path": str(wav),
                     "source": source, "noise": None, "noise_split": "legacy",
-                    "snr_db": snr_db, "seed": None, "category": None,
+                    "snr_db": snr_db, "seed": None, "category": None, "silence": False,
                 })
     if limit:
         keep: list[str] = []
@@ -205,6 +212,8 @@ def items_from_dirs(specs: list[str], limit: int) -> list[dict]:
 
 
 def group_label(item: dict) -> str:
+    if item.get("silence"):
+        return f"纯噪/静音 / {item.get('noise') or '?'}"
     parts = [str(item.get("source") or "wav")]
     if item.get("noise"):
         parts.append(f"{item['noise']}({item.get('noise_split') or '?'})")
@@ -214,6 +223,8 @@ def group_label(item: dict) -> str:
 
 
 def group_order(item: dict) -> tuple:
+    if item.get("silence"):
+        return ("~silence", 9, str(item.get("noise") or ""), 0)
     split = item.get("noise_split") or ""
     rank = {"tuning": 0, "holdout": 1}.get(split, 2)
     snr = item.get("snr_db")
@@ -226,7 +237,7 @@ def group_order(item: dict) -> tuple:
 
 def frozen_config(args) -> Config:
     """所有影响结果的开关都显式写死，避免被本机 config.json 带偏。"""
-    cfg = Config.load().merged(
+    return Config.load().merged(
         engine=args.engine,
         model=args.model,
         itn=bool(args.itn),
@@ -235,28 +246,24 @@ def frozen_config(args) -> Config:
         compute_device=args.compute_device,
         compute_type=args.compute_type,
     )
-    return cfg
 
 
-def evaluate(items: list[dict], cfg: Config, repeat: int) -> tuple[list[dict], dict]:
-    asr = make_asr(cfg)
-    t0 = time.perf_counter()
-    asr.load()
-    load_seconds = time.perf_counter() - t0
-
+def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str) -> list[dict]:
     results = []
     for n, item in enumerate(items, 1):
         path = Path(item["wav_path"])
         if not path.exists():
-            print(f"[eval] 缺文件 {path}", flush=True)
+            print(f"[eval:{mode}] 缺文件 {path}", flush=True)
             continue
         rec = audio.load_wav(path)
         raw_seconds = len(rec.samples) / max(1, rec.samplerate)
         raw16 = audio.resample_to(rec.samples, rec.samplerate, audio.TARGET_SR)
-        x = audio.prepare(rec.samples, rec.samplerate, cfg)
+        x = audio.prepare(rec.samples, rec.samplerate, cfg, vad_mode=mode)
         prep_seconds = len(x) / audio.TARGET_SR
         # 用裁剪前的原始音频判「VAD 能不能找到语音」，裁剪后判会失真
         speech = vad.has_speech(raw16, audio.TARGET_SR, margin_db=cfg.vad_margin_db)
+        # 产品侧的「没听到说话」门控（与 VAD 策略无关）：原始音频有语音且裁剪后不太短
+        gate_pass = bool(speech and prep_seconds >= 0.2)
 
         cers, latencies, texts = [], [], []
         for _ in range(max(1, repeat)):
@@ -270,8 +277,9 @@ def evaluate(items: list[dict], cfg: Config, repeat: int) -> tuple[list[dict], d
         rep = report(item["ref"], hyp)
         ref_norm = normalize(item["ref"])
         hyp_norm = normalize(hyp)
-        excluded = not ref_norm or bool(item.get("silence"))
-        row = {
+        is_silence = bool(item.get("silence"))
+        excluded = not ref_norm or is_silence
+        results.append({
             "id": item["id"],
             "category": item.get("category"),
             "ref": item["ref"],
@@ -282,10 +290,12 @@ def evaluate(items: list[dict], cfg: Config, repeat: int) -> tuple[list[dict], d
             "snr_db": item.get("snr_db"),
             "seed": item.get("seed"),
             "wav": str(path),
+            "is_silence": is_silence,
             "raw_seconds": round(raw_seconds, 3),
             "prepared_seconds": round(prep_seconds, 3),
             "trim_ratio": round(1.0 - prep_seconds / raw_seconds, 4) if raw_seconds else 0.0,
             "vad_speech": bool(speech),
+            "gate_pass": gate_pass,
             "ref_chars": rep["ref_chars"],
             "hyp_chars": rep["hyp_chars"],
             "edits": rep["edits"],
@@ -297,14 +307,13 @@ def evaluate(items: list[dict], cfg: Config, repeat: int) -> tuple[list[dict], d
             "cer_range_pt": round((max(cers) - min(cers)) * 100.0, 4),
             "latency_ms": [round(v, 2) for v in latencies],
             "excluded": excluded,
-            "excluded_reason": "静音参考" if excluded else None,
+            "excluded_reason": "纯噪/静音" if is_silence else ("静音参考" if excluded else None),
             "empty_hyp": not hyp_norm,
-        }
-        results.append(row)
-        if n % 20 == 0 or n == len(items):
-            print(f"[eval] {n}/{len(items)} 最近 {row['id']} CER {row['cer']:.1%}", flush=True)
-
-    return results, {"load_seconds": round(load_seconds, 2)}
+        })
+        if n % 40 == 0 or n == len(items):
+            print(f"[eval:{mode}] {n}/{len(items)} 最近 {item['id']} CER {rep['cer']:.1%}",
+                  flush=True)
+    return results
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -354,96 +363,182 @@ def build_groups(rows: list[dict]) -> list[dict]:
             "noise": rs[0].get("noise"),
             "noise_split": rs[0].get("noise_split"),
             "snr_db": rs[0].get("snr_db"),
+            "is_silence": bool(rs[0].get("is_silence")),
         })
         groups.append(s)
     return groups
 
 
+def false_text(rows: list[dict]) -> dict:
+    """纯噪/静音片段上的误出字：有输出就算误触发。
+
+    fired 是裸模型输出；fired_gated 是再叠产品侧「没听到说话」门控后的结果。
+    """
+    clips = [r for r in rows if r["is_silence"]]
+    fired = [r for r in clips if normalize(r["hyp"])]
+    fired_gated = [r for r in fired if r.get("gate_pass")]
+    return {
+        "clips": len(clips),
+        "fired": len(fired),
+        "fired_gated": len(fired_gated),
+        "rate": len(fired) / len(clips) if clips else 0.0,
+        "rate_gated": len(fired_gated) / len(clips) if clips else 0.0,
+        "chars": sum(len(normalize(r["hyp"])) for r in clips),
+        "examples": [{"id": r["id"], "hyp": r["hyp"]} for r in fired[:5]],
+    }
+
+
+def t1_of(groups: list[dict]) -> dict | None:
+    """T1 = 正常朗读 clean 档（口述基线）。"""
+    rows = [g for g in groups if g["source"] == "normal" and g["snr_db"] is None
+            and not g.get("is_silence")]
+    if not rows:
+        return None
+    return {
+        "items": sum(g["items"] for g in rows),
+        "cer": sum(g["edits"] for g in rows) / max(1, sum(g["ref_chars"] for g in rows)),
+        "trim_ratio": float(np.mean([g["trim_ratio"] for g in rows])),
+        "empty_hyp": sum(g["empty_hyp"] for g in rows),
+    }
+
+
 # ---------------------------------------------------------------- 报告
 
 
+def _fmt(v: float | None, kind: str = "pct") -> str:
+    if v is None:
+        return "-"
+    return f"{v:.2%}" if kind == "pct" else f"{v:.0f}"
+
+
 def render_md(payload: dict, max_detail: int) -> str:
-    env, model, summary = payload["env"], payload["model"], payload["summary"]
-    groups = payload["groups"]
-    det = payload["determinism"]
+    env, model = payload["env"], payload["model"]
+    modes = payload["modes"]
+    names = list(modes)
+    ref = REFERENCE_MODE if REFERENCE_MODE in modes else names[0]
     L = [
         "# Phase 0 评测报告（协议 " + payload["protocol"]["name"] + "）",
         "",
         f"生成时间 {env['timestamp']} · 引擎 `{env['config']['engine']}`"
         + (f"（whisper `{env['config']['model']}`）" if env["config"]["engine"] == "whisper"
-           else "（SenseVoiceSmall int8, sherpa-onnx）"),
+           else "（SenseVoiceSmall int8, sherpa-onnx）")
+        + f" · VAD 策略：{'、'.join(f'`{m}`' for m in names)}",
         "",
         "## 1. 冻结口径",
         "",
         f"- 文本归一化：`{payload['protocol']['normalization']}`（{NORMALIZE_VERSION}）",
         f"- ITN：`{'开' if env['config']['itn'] else '关'}`；数字/单位不做中英映射",
-        "- 静音样本：参考为空的样本剔除出汇总并单列；空识别仍按删除计入 CER",
-        f"- VAD：{payload['protocol']['vad']}",
+        "- 静音样本：参考为空的样本剔除出汇总并单列；空识别仍按删除计入 CER；"
+        "纯噪/数字静音另算「误出字率」",
+        f"- 评测参考口径：`{payload['protocol'].get('reference_mode', ref)}`"
+        "（不做端点裁剪，CER 不受 VAD 干扰）",
+        "- 产品默认：`adaptive`（可切 `none`/`energy`/`silero`），见 §4",
+        f"- VAD 参数：{payload['protocol']['vad']}",
         f"- SNR 定义：{payload['protocol']['snr_definition']}",
-        f"- 确定性门限：同一 WAV 重复 {det['repeat']} 次，CER 极差 < {det['gate_pt']} pt",
+        f"- 确定性门限：同一 WAV 重复 {payload['protocol'].get('repeat', 3)} 次，"
+        f"CER 极差 < {payload['protocol']['determinism_gate_pt']} pt",
         "",
         "## 2. 环境与模型指纹",
         "",
         f"- Python {env['python']} · {env['platform']}",
-        f"- 仓库 commit `{env['git']['commit']}`（未提交文件 {env['git']['dirty_files']} 个，"
-        "工作区改动未提交）",
+        f"- 仓库 commit `{env['git']['commit']}`（未提交文件 {env['git']['dirty_files']} 个）",
         "- 依赖：" + "、".join(f"{k}={v}" for k, v in env["packages"].items() if v),
         f"- 模型：`{model['path']}`",
         f"- 模型 sha256：`{model['sha256']}`（{model['size_mb']} MB）",
         f"- 配置：{json.dumps(env['config'], ensure_ascii=False)}",
         f"- 峰值 RSS：{(str(env['peak_rss_mb']) + ' MB') if env['peak_rss_mb'] is not None else '不可用（Windows 待真机补）'}",
-        f"- 模型加载耗时：{env['load_seconds']} s",
+        f"- 模型加载耗时：{env['load_seconds']} s（所有策略共用一次加载）",
         "",
-        "## 3. 汇总",
+        "## 3. 策略对照汇总",
         "",
-        f"- 有效句数 {summary['items']}（剔除静音 {summary['excluded']}），"
-        f"参考字数 {summary['ref_chars']}",
-        f"- **总体 CER {summary['cer']:.2%}**（句均 {summary['mean_cer']:.2%}）",
-        f"- 替换 {summary['sub_rate']:.2%} · 删除 {summary['del_rate']:.2%} · "
-        f"插入 {summary['ins_rate']:.2%}",
-        f"- 延迟 P50 {summary['latency_p50_ms']:.0f} ms · P95 {summary['latency_p95_ms']:.0f} ms "
-        f"· RTF P50 {summary['rtf_p50']:.3f}",
-        f"- VAD 平均裁剪 {summary['trim_ratio']:.1%}，判无语音 {summary['vad_silent']} 句，"
-        f"空识别 {summary['empty_hyp']} 句",
-        "",
-        "## 4. 分档结果",
-        "",
-        "| 组 | 句数 | CER | SUB | DEL | INS | P50 ms | P95 ms | 裁剪 | 空识别 |",
-        "|---|---|---|---|---|---|---|---|---|---|",
+        "| 策略 | 句数 | CER | SUB | DEL | INS | P50 ms | P95 ms | 裁剪 | 空识别 | 纯噪误出字 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for g in groups:
+    for m in names:
+        s = modes[m]["summary"]
+        f = modes[m].get("false_text") or {"clips": 0, "fired": 0}
+        tag = "（参考）" if m == ref else ""
         L.append(
-            f"| {g['label']} | {g['items']} | {g['cer']:.2%} | {g['sub_rate']:.2%} | "
-            f"{g['del_rate']:.2%} | {g['ins_rate']:.2%} | {g['latency_p50_ms']:.0f} | "
-            f"{g['latency_p95_ms']:.0f} | {g['trim_ratio']:.0%} | {g['empty_hyp']} |"
+            f"| `{m}`{tag} | {s['items']} | {s['cer']:.2%} | {s['sub_rate']:.2%} | "
+            f"{s['del_rate']:.2%} | {s['ins_rate']:.2%} | {s['latency_p50_ms']:.0f} | "
+            f"{s['latency_p95_ms']:.0f} | {s['trim_ratio']:.0%} | {s['empty_hyp']} | "
+            f"{f['fired']}/{f['clips']} |"
         )
+    t1 = payload.get("t1") or {}
+    if t1:
+        L += ["", "T1（正常朗读 clean）不退化检查：", "",
+              "| 策略 | T1 CER | 相对 energy | T1 裁剪 | 空识别 |",
+              "|---|---|---|---|---|"]
+        base = t1.get("energy", {}).get("cer")
+        for m in names:
+            v = t1.get(m)
+            if not v:
+                continue
+            delta = "-" if base is None else f"{(v['cer'] - base) * 100:+.2f} pt"
+            L.append(f"| `{m}` | {v['cer']:.2%} | {delta} | {v['trim_ratio']:.0%} | "
+                     f"{v['empty_hyp']} |")
 
-    L += [
-        "",
-        "## 5. 确定性复测",
-        "",
-        f"- 最大 CER 极差 {det['max_cer_range_pt']:.3f} pt（门限 {det['gate_pt']} pt）："
-        f"**{'通过' if det['passed'] else '未通过'}**",
-        f"- 超限样本：{len(det['violations'])}",
-    ]
-    for v in det["violations"][:10]:
-        L.append(f"  - {v['id']}: 极差 {v['cer_range_pt']:.3f} pt")
+    # 分组矩阵
+    ref_groups = modes[ref]["groups"]
+    normal_groups = [g for g in ref_groups if not g.get("is_silence")]
+    L += ["", "## 4. 分档 A/B（CER）", "",
+          "| 组 | " + " | ".join(f"`{m}`" for m in names) + " |",
+          "|---" * (len(names) + 1) + "|"]
+    for g in normal_groups:
+        cells = []
+        for m in names:
+            gg = next((x for x in modes[m]["groups"] if x["label"] == g["label"]), None)
+            cells.append(_fmt(gg["cer"] if gg else None))
+        star = " ★" if g["source"] == "normal" and g["snr_db"] is None else ""
+        L.append(f"| {g['label']}{star} | " + " | ".join(cells) + " |")
 
-    silence = payload["silence"]
-    L += ["", "## 6. 静音/空识别单列", ""]
+    L += ["", "## 5. 裁剪与延迟（A/B）", "",
+          "| 组 | " + " | ".join(f"`{m}` 裁剪" for m in names) + " | "
+          + " | ".join(f"`{m}` P95" for m in names) + " |",
+          "|---" * (len(names) * 2 + 1) + "|"]
+    for g in normal_groups:
+        trims, p95s = [], []
+        for m in names:
+            gg = next((x for x in modes[m]["groups"] if x["label"] == g["label"]), None)
+            trims.append(f"{gg['trim_ratio']:.0%}" if gg else "-")
+            p95s.append(f"{gg['latency_p95_ms']:.0f}" if gg else "-")
+        L.append(f"| {g['label']} | " + " | ".join(trims + p95s) + " |")
+
+    L += ["", "## 6. 纯噪/静音误出字", "",
+          "| 策略 | 片段 | 裸误出字 | 过产品门控后 | 总字数 | 示例 |",
+          "|---|---|---|---|---|---|"]
+    for m in names:
+        f = modes[m].get("false_text")
+        if not f:
+            continue
+        ex = "；".join(x["hyp"][:16] for x in f["examples"]) or "—"
+        L.append(f"| `{m}` | {f['clips']} | {f['fired']} ({f['rate']:.0%}) | "
+                 f"{f.get('fired_gated', 0)} ({f.get('rate_gated', 0):.0%}) | "
+                 f"{f['chars']} | {ex} |")
+
+    L += ["", "## 7. 确定性复测", ""]
+    for m in names:
+        d = modes[m]["determinism"]
+        L.append(f"- `{m}`：最大 CER 极差 {d['max_cer_range_pt']:.3f} pt（门限 "
+                 f"{d['gate_pt']} pt）→ {'通过' if d['passed'] else '未通过'}，"
+                 f"超限 {len(d['violations'])} 条")
+
+    ref_mode = modes[ref]
+    silence = ref_mode.get("silence") or []
+    L += ["", "## 8. 静音/空识别单列（参考口径）", ""]
     if silence:
         L += ["| 句子 | 类型 | 参考 | 识别 |", "|---|---|---|---|"]
         for s in silence[:max_detail]:
-            L.append(f"| {s['id']} | {s['excluded_reason'] or '空识别'} | {s['ref']} | "
+            L.append(f"| {s['id']} | {s.get('excluded_reason') or '空识别'} | {s['ref']} | "
                      f"{s['hyp'] or '（空）'} |")
         if len(silence) > max_detail:
             L.append(f"\n（共 {len(silence)} 条，这里只列前 {max_detail} 条，全量见 JSON）")
     else:
         L.append("（本批次没有静音参考或空识别样本）")
 
-    worst = sorted([r for r in payload["items"] if not r["excluded"]],
+    worst = sorted([r for r in ref_mode["items"] if not r["excluded"]],
                    key=lambda r: r["cer"], reverse=True)[:max_detail]
-    L += ["", f"## 7. 最差 {len(worst)} 句明细", "",
+    L += ["", f"## 9. 最差 {len(worst)} 句明细（参考口径 `{ref}`）", "",
           "| 句子 | 组 | 参考 | 识别 | CER |", "|---|---|---|---|---|"]
     for r in worst:
         L.append(f"| {r['id']} | {group_label(r)} | {r['ref']} | {r['hyp'] or '（空）'} | "
@@ -452,11 +547,20 @@ def render_md(payload: dict, max_detail: int) -> str:
     return "\n".join(L)
 
 
+def derive_t1(modes: dict) -> dict:
+    out = {}
+    for m, v in modes.items():
+        t = t1_of(v["groups"])
+        if t:
+            out[m] = t
+    return out
+
+
 # ---------------------------------------------------------------- 主流程
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Phase 0 评测协议（冻结口径 + 一条命令出报告）")
+    ap = argparse.ArgumentParser(description="Phase 0 评测协议（多 VAD 策略 A/B + 分层报告）")
     ap.add_argument("--manifest", help="数据集 manifest.jsonl")
     ap.add_argument("--wav-dir", action="append", default=[], metavar="label=dir",
                     help="已有 WAV 目录，可多次给；ref 从 data/bench_zh.tsv 取")
@@ -467,16 +571,22 @@ def main() -> None:
     ap.add_argument("--noise-dir", action="append", default=[], metavar="name=dir",
                     help="--build 的真实录音噪声目录（作为留出噪声）")
     ap.add_argument("--build-limit", type=int, default=0, help="--build 只用前 N 句")
+    ap.add_argument("--include-silence", action="store_true",
+                    help="--build 时生成纯噪/数字静音片段（测误出字）")
+    ap.add_argument("--include-clean", action="store_true",
+                    help="--build 时保留不加噪的原始语音（clean/T1 档）")
     ap.add_argument("--snr", default="-5,0,5,10,20")
     ap.add_argument("--seeds", default="0,1,2")
     ap.add_argument("--engine", default="sensevoice", choices=["sensevoice", "whisper"])
     ap.add_argument("--model", default="small")
     ap.add_argument("--itn", action="store_true", help="打开 ITN（默认关闭，冻结点）")
-    ap.add_argument("--vad-margin", type=float, default=10.0, help="VAD 门限 dB（冻结 10）")
+    ap.add_argument("--vad-margin", type=float, default=10.0, help="energy 模式门限 dB")
+    ap.add_argument("--vad-modes", default="none,energy,adaptive,silero",
+                    help=f"逗号分隔，可选 {','.join(VAD_MODES)}")
     ap.add_argument("--compute-device", default="cpu")
     ap.add_argument("--compute-type", default="int8")
     ap.add_argument("--repeat", type=int, default=3, help="同一 WAV 重复次数")
-    ap.add_argument("--limit", type=int, default=0, help="只评测前 N 条")
+    ap.add_argument("--limit", type=int, default=0, help="只评测前 N 句")
     ap.add_argument("--max-detail", type=int, default=15)
     ap.add_argument("--json-out")
     ap.add_argument("--md-out")
@@ -485,6 +595,16 @@ def main() -> None:
 
     if args.from_json:
         payload = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
+        if "modes" not in payload:  # 兼容 phase0 单策略报告
+            payload = {"protocol": payload["protocol"], "env": payload["env"],
+                       "model": payload["model"], "t1": {},
+                       "modes": {"energy": {k: payload[k] for k in
+                                            ("summary", "groups", "determinism",
+                                             "silence", "items") if k in payload}}}
+            for v in payload["modes"].values():
+                v.setdefault("false_text", {"clips": 0, "fired": 0, "rate": 0.0,
+                                            "chars": 0, "examples": []})
+        payload.setdefault("t1", derive_t1(payload["modes"]))
         md_out = Path(args.md_out or Path(args.from_json).with_suffix(".md"))
         md_out.write_text(render_md(payload, args.max_detail), encoding="utf-8")
         print(f"报告：{md_out}")
@@ -502,6 +622,8 @@ def main() -> None:
             seeds=tuple(int(x) for x in args.seeds.split(",") if x.strip()),
             limit=args.build_limit,
             noise_dirs=parse_sources(args.noise_dir) if args.noise_dir else None,
+            include_silence=args.include_silence,
+            include_clean=args.include_clean,
         )
         if args.manifest and Path(args.manifest) != manifest:
             print(f"[eval] 注意：--build 产出 {manifest}，忽略 --manifest {args.manifest}")
@@ -516,16 +638,44 @@ def main() -> None:
     if not items:
         raise SystemExit("没有可评测的样本")
 
+    modes = [m.strip() for m in args.vad_modes.split(",") if m.strip()]
+    bad = [m for m in modes if m not in VAD_MODES]
+    if bad:
+        raise SystemExit(f"未知 --vad-modes：{bad}，可选 {list(VAD_MODES)}")
+
     cfg = frozen_config(args)
     print(f"[eval] {len(items)} 条 · engine={cfg.engine} itn={cfg.itn} "
-          f"vad_margin={cfg.vad_margin_db} repeat={args.repeat}", flush=True)
-    rows, timing = evaluate(items, cfg, args.repeat)
+          f"vad={modes} repeat={args.repeat}", flush=True)
+    asr = make_asr(cfg)
+    t0 = time.perf_counter()
+    asr.load()
+    load_seconds = time.perf_counter() - t0
 
-    summary = summarize(rows)
-    groups = build_groups(rows)
-    max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
-    violations = [r for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT]
-    silence = [r for r in rows if r["excluded"] or r["empty_hyp"]]
+    modes_payload = {}
+    for mode in modes:
+        print(f"\n[eval] ===== {mode} =====", flush=True)
+        rows = evaluate(asr, items, cfg, args.repeat, mode)
+        max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
+        modes_payload[mode] = {
+            "summary": summarize(rows),
+            "groups": build_groups(rows),
+            "determinism": {
+                "repeat": args.repeat,
+                "gate_pt": CER_RANGE_GATE_PT,
+                "max_cer_range_pt": round(max_range, 4),
+                "passed": max_range < CER_RANGE_GATE_PT,
+                "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
+                               for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT],
+            },
+            "false_text": false_text(rows),
+            "silence": [
+                {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
+                 "excluded_reason": r["excluded_reason"]
+                 or ("空识别" if r["empty_hyp"] else None)}
+                for r in rows if r["excluded"] or r["empty_hyp"]
+            ],
+            "items": rows,
+        }
 
     rss = peak_rss_mb()
     env = {
@@ -546,55 +696,45 @@ def main() -> None:
             "language": cfg.language,
         },
         "peak_rss_mb": None if rss is None else round(rss, 1),
-        "load_seconds": timing["load_seconds"],
+        "load_seconds": round(load_seconds, 2),
     }
     payload = {
         "protocol": {
             "name": PROTOCOL,
             "normalization": "strip_punct -> lower -> 去空白（metrics.normalize）",
             "itn_frozen": False,
-            "vad": "prepare(): 16k 重采样+60Hz 高通+trim(margin=10dB, pad=0.12s, "
-                   "floor=-55dBFS)，裁完不足 0.1s 保留原段",
-            "silence_policy": "参考为空的样本剔除并单列；空识别计入 CER（按删除）",
+            "vad": "none=不裁；energy=trim(margin=10dB, pad=0.12s, floor=-55dBFS)；"
+                   "adaptive=trim(噪声底+0.5×估计SNR，夹3~10dB，裁剪超40%则保留原段)；"
+                   "silero=Silero VAD(sherpa-onnx, threshold=0.5)",
+            "vad_modes": modes,
+            "reference_mode": REFERENCE_MODE if REFERENCE_MODE in modes else modes[0],
+            "silence_policy": "参考为空的样本剔除并单列；空识别计入 CER（按删除）；"
+                              "纯噪片段只统计误出字率",
             "snr_definition": "语音活动帧 RMS（20ms 帧、噪声底 +10dB 以上）",
             "determinism_gate_pt": CER_RANGE_GATE_PT,
+            "repeat": args.repeat,
         },
         "env": env,
         "model": model_fingerprint(cfg),
-        "summary": summary,
-        "groups": groups,
-        "determinism": {
-            "repeat": args.repeat,
-            "gate_pt": CER_RANGE_GATE_PT,
-            "max_cer_range_pt": round(max_range, 4),
-            "passed": max_range < CER_RANGE_GATE_PT,
-            "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
-                           for r in violations],
-        },
-        "silence": [
-            {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
-             "excluded_reason": r["excluded_reason"] or ("空识别" if r["empty_hyp"] else None)}
-            for r in silence
-        ],
-        "items": rows,
+        "modes": modes_payload,
     }
+    payload["t1"] = derive_t1(modes_payload)
 
     stem = Path(args.manifest).parent.name if args.manifest else "wavdirs"
-    json_out = Path(args.json_out or DEFAULT_OUT / f"{stem}_{cfg.engine}.json")
-    md_out = Path(args.md_out or DEFAULT_OUT / f"{stem}_{cfg.engine}.md")
+    json_out = Path(args.json_out or DEFAULT_OUT / f"{stem}.json")
+    md_out = Path(args.md_out or DEFAULT_OUT / f"{stem}.md")
     json_out.parent.mkdir(parents=True, exist_ok=True)
     md_out.parent.mkdir(parents=True, exist_ok=True)
     json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     md_out.write_text(render_md(payload, args.max_detail), encoding="utf-8")
 
-    print("\n组\t\t\t句数\tCER\tSUB\tDEL\tINS\tP95ms\t裁剪")
-    for g in groups:
-        print(f"{g['label']:<34}{g['items']:>3}\t{g['cer']:6.1%}\t{g['sub_rate']:6.1%}\t"
-              f"{g['del_rate']:6.1%}\t{g['ins_rate']:6.1%}\t{g['latency_p95_ms']:6.0f}\t"
-              f"{g['trim_ratio']:5.0%}")
-    print(f"\n总体 CER {summary['cer']:.2%} · 确定性极差 {max_range:.3f} pt "
-          f"({'通过' if max_range < CER_RANGE_GATE_PT else '未通过'})")
-    print(f"报告：{md_out}\n数据：{json_out}")
+    print("\n策略\tCER\t裁剪\t空识别\t纯噪误出字\tP95ms")
+    for m in modes:
+        s = modes_payload[m]["summary"]
+        f = modes_payload[m]["false_text"]
+        print(f"{m:<9}{s['cer']:6.1%}\t{s['trim_ratio']:4.0%}\t{s['empty_hyp']:>3}\t"
+              f"{f['fired']}/{f['clips']}\t\t{s['latency_p95_ms']:.0f}")
+    print(f"\n报告：{md_out}\n数据：{json_out}")
 
 
 if __name__ == "__main__":

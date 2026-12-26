@@ -171,6 +171,8 @@ def build(
     limit: int = 0,
     overwrite: bool = False,
     noise_dirs: dict[str, Path] | None = None,
+    include_silence: bool = False,
+    include_clean: bool = False,
 ) -> Path:
     """构建数据集，返回 manifest.jsonl 路径。"""
     rows = load_manifest_tsv()
@@ -186,6 +188,7 @@ def build(
 
     records: list[dict] = []
     missing: list[str] = []
+    speech_levels: list[float] = []
     for source, src_dir in sources.items():
         for sid, cat, ref in rows:
             wav = src_dir / f"{sid}.wav"
@@ -194,6 +197,18 @@ def build(
                 continue
             rec = audio.load_wav(wav)
             speech = audio.resample_to(rec.samples, rec.samplerate, SR)
+            speech_levels.append(active_rms(speech, SR))
+            if include_clean:
+                rel = Path("wav") / source / "clean" / f"{sid}.wav"
+                dst = out_dir / rel
+                if overwrite or not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    audio.save_wav(dst, speech, SR)
+                records.append({
+                    "id": sid, "category": cat, "ref": ref, "wav": str(rel),
+                    "source": source, "noise": None, "noise_file": None,
+                    "noise_split": "clean", "snr_db": None, "seed": None, "sr": SR,
+                })
             for noise_name, split, display, files in noises:
                 for snr_db in snrs:
                     for seed in seeds:
@@ -228,6 +243,47 @@ def build(
         print(f"[build] {source}: {len(rows)} 句 × {len(noises)} 噪声 × {len(snrs)} SNR × "
               f"{len(seeds)} 种子", flush=True)
 
+    silence_count = 0
+    if include_silence:
+        # 纯噪片段：噪声电平对齐所选句子的活动语音 RMS（等价 0 dB），用来测「误出字」
+        ref_rms = float(np.median(speech_levels)) if speech_levels else 0.05
+        n = int(3.0 * SR)
+        for noise_name, split, display, files in noises:
+            for seed in seeds:
+                noise_file = None
+                if files:
+                    noise, noise_file = real_noise(files, n, SR, "silence", seed)
+                    key = f"{display}_{Path(noise_file).stem}"
+                else:
+                    noise = make_noise(display, n, SR, seed)
+                    key = display
+                y = noise / (float(np.sqrt(np.mean(noise ** 2))) + 1e-12) * ref_rms
+                rel = Path("wav") / "silence" / key / f"seed{seed}.wav"
+                dst = out_dir / rel
+                if overwrite or not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    audio.save_wav(dst, y.astype(np.float32), SR)
+                records.append({
+                    "id": f"silence_{key}_s{seed}", "category": "silence", "ref": "",
+                    "wav": str(rel), "source": "silence", "noise": display,
+                    "noise_file": noise_file, "noise_split": split, "snr_db": None,
+                    "seed": seed, "sr": SR, "silence": True,
+                })
+                silence_count += 1
+        rel = Path("wav") / "silence" / "digital" / "silence.wav"
+        dst = out_dir / rel
+        if overwrite or not dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            audio.save_wav(dst, np.zeros(int(1.5 * SR), dtype=np.float32), SR)
+        records.append({
+            "id": "silence_digital", "category": "silence", "ref": "",
+            "wav": str(rel), "source": "silence", "noise": "digital",
+            "noise_file": None, "noise_split": "none", "snr_db": None,
+            "seed": None, "sr": SR, "silence": True,
+        })
+        silence_count += 1
+        print(f"[build] 纯噪/静音片段 {silence_count} 条（电平对齐活动语音 RMS）", flush=True)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     with manifest_path.open("w", encoding="utf-8") as f:
         for r in records:
@@ -243,6 +299,7 @@ def build(
         "snr_basis": "语音活动帧 RMS（20ms 帧，噪声底 +10dB 以上）",
         "sources": {k: str(v) for k, v in sources.items()},
         "items": len(records),
+        "silence_items": silence_count,
         "missing": missing,
     }
     (out_dir / "build.json").write_text(
@@ -263,6 +320,10 @@ def main() -> None:
     ap.add_argument("--snr", default=",".join(str(s) for s in SNRS), help="逗号分隔的 SNR dB")
     ap.add_argument("--seeds", default=",".join(str(s) for s in SEEDS), help="逗号分隔的噪声种子")
     ap.add_argument("--limit", type=int, default=0, help="只用前 N 句")
+    ap.add_argument("--include-silence", action="store_true",
+                    help="额外生成纯噪/数字静音片段（测 VAD 误出字）")
+    ap.add_argument("--include-clean", action="store_true",
+                    help="额外保留不加噪的原始语音（T1 / clean 档）")
     ap.add_argument("--overwrite", action="store_true", help="重写已有 WAV")
     args = ap.parse_args()
 
@@ -274,6 +335,8 @@ def main() -> None:
         limit=args.limit,
         overwrite=args.overwrite,
         noise_dirs=parse_sources(args.noise_dir) if args.noise_dir else None,
+        include_silence=args.include_silence,
+        include_clean=args.include_clean,
     )
 
 

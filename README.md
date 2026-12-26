@@ -161,9 +161,14 @@ python -m whispertype config                    # 查看
 python -m whispertype config set model medium
 python -m whispertype config set hotkey f9
 python -m whispertype config set mode toggle
+python -m whispertype config set vad_mode adaptive   # none/energy/adaptive/silero
 ```
 
-常用项：`device`、`model`、`hotkey`、`mode`、`inject`、`paste_threshold`、`llm_enabled`。
+常用项：`device`、`model`、`hotkey`、`mode`、`vad_mode`、`inject`、`paste_threshold`、`llm_enabled`。
+
+`vad_mode` 是端点裁剪策略：`adaptive`（默认，按估计 SNR 自适应门限，裁剪超 40% 就整段保留）、
+`none`（完全不裁，CER 最低但长静音也会送进模型）、`energy`（旧的固定 10 dB，中等信噪比会半裁）、
+`silero`（Silero VAD，首次会下载 0.6 MB 模型）。A/B 数据见 `baseline/s2_report.md`。
 
 ## 7. 常见问题
 

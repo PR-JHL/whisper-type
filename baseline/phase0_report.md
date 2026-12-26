@@ -4,6 +4,10 @@
 范围：只动依赖声明、评测口径与脚本；**识别逻辑（audio/vad/asr/sensevoice/textproc/inject 的运行时行为）未改**。
 未手动 commit / push；工作区被环境自动快照提交过一次（`f2e2a6d`，本地分支，未推远端）。
 
+> 更新（S2-1）：评测参考口径已改为 `none`（不做端点裁剪）。本报告所有 SNR 数字都是
+> `energy`（旧默认）的**产品链路**口径，不是模型能力上限；参考口径下同一批数据整体
+> 37.40% → 26.66%，0 dB 档 67.13% → 35.10%。见 [S2-1 报告](s2_report.md)。
+
 ## 0. 结论摘要
 
 - **S1 完成**：`requirements.txt` / `pyproject.toml` 补齐 sherpa-onnx、huggingface_hub、websocket-client、

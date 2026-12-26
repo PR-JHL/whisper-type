@@ -184,8 +184,12 @@ def normalize_rms(x: np.ndarray, target_dbfs: float = -20.0, max_gain_db: float 
     return y.astype(np.float32)
 
 
-def prepare(x: np.ndarray, sr: int, cfg: Config) -> np.ndarray:
-    """原始录音 -> 16k 单声道、去首尾静音、归一化。"""
+def prepare(x: np.ndarray, sr: int, cfg: Config, vad_mode: str | None = None) -> np.ndarray:
+    """原始录音 -> 16k 单声道、去首尾静音、归一化。
+
+    vad_mode：none（不裁）/ energy（现状 10 dB 能量门限）/ adaptive（自适应门限）/
+    silero（Silero VAD，首次会下载模型）。
+    """
     x = np.asarray(x, dtype=np.float32)
     if x.ndim > 1:
         x = x.mean(axis=1)
@@ -193,7 +197,17 @@ def prepare(x: np.ndarray, sr: int, cfg: Config) -> np.ndarray:
         return x
     x = resample_to(x, sr, TARGET_SR)
     x = highpass(x, TARGET_SR, 60.0)
-    trimmed = vad.trim(x, TARGET_SR, margin_db=cfg.vad_margin_db, pad=0.12)
+    mode = (vad_mode or getattr(cfg, "vad_mode", "energy") or "energy").lower()
+    if mode == "none":
+        trimmed = x
+    elif mode == "adaptive":
+        trimmed = vad.trim_adaptive(x, TARGET_SR, pad=0.12)
+    elif mode == "silero":
+        trimmed = vad.trim_silero(x, TARGET_SR, pad=0.12)
+    elif mode == "energy":
+        trimmed = vad.trim(x, TARGET_SR, margin_db=cfg.vad_margin_db, pad=0.12)
+    else:
+        raise ValueError(f"未知 vad_mode={mode!r}（可选 none/energy/adaptive/silero）")
     # 如果整段都是"说话"（没有静音作参考），trim 可能把整段判没，此时保留原段
     if len(trimmed) >= int(0.1 * TARGET_SR):
         x = trimmed
