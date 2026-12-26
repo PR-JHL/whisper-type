@@ -21,6 +21,9 @@ class Config:
     vad_margin_db: float = 10.0  # 高出噪声底多少 dB 算说话（energy 模式）
     vad_mode: str = "adaptive"  # none / energy / adaptive / silero；S2 A/B 后默认 adaptive
     min_utterance: float = 0.25  # 短于这个秒数丢弃
+    # 前端降噪（S2-2 A/B 后默认关闭：气声源上全湿伤害大，0.5 湿基本持平）
+    denoise: str = "off"  # off / gtcrn / dpdfnet
+    denoise_wet: float = 0.5  # 干湿比：y=(1-w)*dry+w*denoised；0=关，1=全湿（不建议）
 
     # 识别
     engine: str = "sensevoice"  # sensevoice（默认，气声更准更快）/ whisper

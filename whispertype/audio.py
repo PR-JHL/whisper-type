@@ -184,11 +184,19 @@ def normalize_rms(x: np.ndarray, target_dbfs: float = -20.0, max_gain_db: float 
     return y.astype(np.float32)
 
 
-def prepare(x: np.ndarray, sr: int, cfg: Config, vad_mode: str | None = None) -> np.ndarray:
-    """原始录音 -> 16k 单声道、去首尾静音、归一化。
+def prepare(
+    x: np.ndarray,
+    sr: int,
+    cfg: Config,
+    vad_mode: str | None = None,
+    denoiser=None,  # noqa: ANN001  enhance.Denoiser；None 时按 cfg.denoise 决定
+) -> np.ndarray:
+    """原始录音 -> 16k 单声道、去首尾静音、前端降噪（可选）、归一化。
 
     vad_mode：none（不裁）/ energy（现状 10 dB 能量门限）/ adaptive（自适应门限）/
     silero（Silero VAD，首次会下载模型）。
+    denoiser：显式传入的降噪器（评测用）；不给则看 cfg.denoise（off/gtcrn/dpdfnet），
+    顺序固定为「VAD 裁剪 -> 降噪干湿混合 -> 归一化」，保证评测与产品同一条路径。
     """
     x = np.asarray(x, dtype=np.float32)
     if x.ndim > 1:
@@ -211,6 +219,12 @@ def prepare(x: np.ndarray, sr: int, cfg: Config, vad_mode: str | None = None) ->
     # 如果整段都是"说话"（没有静音作参考），trim 可能把整段判没，此时保留原段
     if len(trimmed) >= int(0.1 * TARGET_SR):
         x = trimmed
+    if denoiser is None and getattr(cfg, "denoise", "off") not in (None, "", "off"):
+        from . import enhance  # 延迟导入：不装/不启用前端时不影响纯音频路径
+
+        denoiser = enhance.get_denoiser(cfg)
+    if denoiser is not None:
+        x = denoiser(x, TARGET_SR)
     x = normalize_rms(x, cfg.target_dbfs)
     return x
 

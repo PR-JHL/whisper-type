@@ -29,6 +29,8 @@ def _cfg(args) -> Config:
         "compute_type": getattr(args, "compute_type", None),
         "mode": "toggle" if getattr(args, "toggle", False) else None,
         "vad_mode": getattr(args, "vad_mode", None),
+        "denoise": getattr(args, "denoise", None),
+        "denoise_wet": getattr(args, "denoise_wet", None),
         "inject": False if getattr(args, "no_inject", False) else None,
         "hud": False if getattr(args, "no_hud", False) else None,
         "llm_enabled": True if getattr(args, "llm", False) else None,
@@ -101,7 +103,15 @@ def cmd_doctor(args) -> None:
 
     cfg = Config.load()
     print(f"配置        {CONFIG_PATH}  model={cfg.model} hotkey={cfg.hotkey} "
-          f"mode={cfg.mode} vad={cfg.vad_mode}")
+          f"mode={cfg.mode} vad={cfg.vad_mode} denoise={cfg.denoise}"
+          f"@{cfg.denoise_wet:.2f}")
+
+    from . import enhance
+
+    for backend in ("gtcrn", "dpdfnet"):
+        p = enhance.model_path(backend)
+        state = f"已下载 {p.stat().st_size/1e6:.1f}MB" if p.exists() else "未下载（启用时自动下）"
+        print(f"前端降噪    {backend:<8}{state}  {enhance.MODEL_LICENSES[backend]}")
 
     try:
         default = audio.default_input_index()
@@ -363,6 +373,9 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--asr", action="store_true", help="顺便识别一次")
     m.add_argument("--model")
     m.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"])
+    m.add_argument("--denoise", choices=["off", "gtcrn", "dpdfnet"],
+                   help="前端降噪（默认 off；S2-2 A/B 后不推荐默认开启）")
+    m.add_argument("--denoise-wet", type=float, help="干湿比 0~1，默认 0.5")
     m.set_defaults(func=cmd_mic_check)
 
     t = sub.add_parser("transcribe", help="识别一个 WAV，或现场录一段")
@@ -374,6 +387,8 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--compute-device", choices=["auto", "cpu", "cuda"])
     t.add_argument("--compute-type")
     t.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"])
+    t.add_argument("--denoise", choices=["off", "gtcrn", "dpdfnet"])
+    t.add_argument("--denoise-wet", type=float, help="干湿比 0~1，默认 0.5")
     t.add_argument("--ref", help="参考文本，用来算 CER")
     t.set_defaults(func=cmd_transcribe, no_inject=True)
 
@@ -394,6 +409,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--compute-type")
     r.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"],
                    help="端点裁剪策略（默认 adaptive，可回退 energy/none）")
+    r.add_argument("--denoise", choices=["off", "gtcrn", "dpdfnet"],
+                   help="前端降噪（默认 off；如开启建议 --denoise-wet 0.5）")
+    r.add_argument("--denoise-wet", type=float, help="干湿比 0~1，默认 0.5")
     r.add_argument("--toggle", action="store_true", help="按一下开始/再按结束")
     r.add_argument("--no-inject", action="store_true", help="只识别不输入")
     r.add_argument("--no-hud", action="store_true", help="不开小窗口，只在控制台输出")

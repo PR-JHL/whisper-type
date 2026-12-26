@@ -1,13 +1,17 @@
-"""Phase 0 S0/S2 评测协议：一条命令出分层报告（多 VAD 策略 A/B）。
+"""Phase 0 S0/S2 评测协议：一条命令出分层报告（多 VAD 策略 × 多前端组合 A/B）。
 
-口径（协议 phase0-v1，改动必须升版本号）：
+口径（协议 phase0-v1；改归一化/ITN/静音/SNR/确定性这些**定义**必须升版本号，
+只新增可选 A/B 维度不需要——新增维度会写进 payload 的对应字段自描述）：
 - 归一化：两侧都走 whispertype.metrics.normalize（去中英标点/空白、ASCII 小写），
   不做数字/ITN 映射；ITN 固定关闭（--itn 才会打开，且写进报告）。
 - 静音样本：参考为空的样本单列并剔除出 CER 汇总；空识别（hyp 为空）仍计入 CER
   （按删除算），同时单列统计。纯噪/数字静音另算「误出字率」。
 - VAD：可切 none / energy / adaptive / silero 四种策略；none 是**评测参考口径**
   （不受 VAD 干扰），产品口径默认 energy，A/B 后建议 adaptive。
-- 指标：CER（按字汇总）+ 替换/删除/插入、P50/P95 延迟、RTF、峰值 RSS、版本与模型指纹。
+- 前端（S2-2 新增，可选）：off / gtcrn[:wet] / dpdfnet[:wet]，位置固定在
+  「VAD 裁剪 -> 干湿混合 -> 归一化」，与产品 audio.prepare 同一条路径。
+- 指标：CER（按字汇总）+ 替换/删除/插入、P50/P95 延迟、RTF、峰值 RSS、版本与模型指纹；
+  开前端时另记降噪单核 CPU（RTF、占 ASR 比例）与降噪墙钟 P95。
 - 确定性：同一 WAV 重复 N 次（默认 3），CER 极差门限 0.3 pt。
 
 一条命令（缺失数据集时自动构建）：
@@ -19,6 +23,10 @@
 只跑 A/B（已有数据集）：
     python tools/eval_protocol.py --manifest .../manifest.jsonl \
         --vad-modes none,energy,adaptive,silero --repeat 3
+
+只跑前端 A/B（参考口径，S2-2）：
+    python tools/eval_protocol.py --manifest .../manifest.jsonl \
+        --vad-modes none --frontends off,gtcrn:0.5,dpdfnet:0.5 --repeat 3
 
 只重渲染报告（不重新识别）：
     python tools/eval_protocol.py --from-json result.json --md-out result.md
@@ -245,20 +253,28 @@ def frozen_config(args) -> Config:
         language="zh",
         compute_device=args.compute_device,
         compute_type=args.compute_type,
+        denoise="off",  # 前端只走 --frontends 显式参数，防止本机配置串味
     )
 
 
-def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str) -> list[dict]:
+def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
+             denoiser=None, label: str | None = None) -> list[dict]:  # noqa: ANN001
+    label = label or mode
     results = []
     for n, item in enumerate(items, 1):
         path = Path(item["wav_path"])
         if not path.exists():
-            print(f"[eval:{mode}] 缺文件 {path}", flush=True)
+            print(f"[eval:{label}] 缺文件 {path}", flush=True)
             continue
         rec = audio.load_wav(path)
         raw_seconds = len(rec.samples) / max(1, rec.samplerate)
         raw16 = audio.resample_to(rec.samples, rec.samplerate, audio.TARGET_SR)
-        x = audio.prepare(rec.samples, rec.samplerate, cfg, vad_mode=mode)
+        c0 = denoiser.stats.cpu_seconds if denoiser else 0.0
+        w0 = denoiser.stats.wall_seconds if denoiser else 0.0
+        x = audio.prepare(rec.samples, rec.samplerate, cfg, vad_mode=mode,
+                          denoiser=denoiser)
+        front_cpu_ms = (denoiser.stats.cpu_seconds - c0) * 1000.0 if denoiser else 0.0
+        front_wall_ms = (denoiser.stats.wall_seconds - w0) * 1000.0 if denoiser else 0.0
         prep_seconds = len(x) / audio.TARGET_SR
         # 用裁剪前的原始音频判「VAD 能不能找到语音」，裁剪后判会失真
         speech = vad.has_speech(raw16, audio.TARGET_SR, margin_db=cfg.vad_margin_db)
@@ -306,12 +322,14 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str) -> lis
             "cer_repeats": cers,
             "cer_range_pt": round((max(cers) - min(cers)) * 100.0, 4),
             "latency_ms": [round(v, 2) for v in latencies],
+            "front_cpu_ms": round(front_cpu_ms, 2),
+            "front_wall_ms": round(front_wall_ms, 2),
             "excluded": excluded,
             "excluded_reason": "纯噪/静音" if is_silence else ("静音参考" if excluded else None),
             "empty_hyp": not hyp_norm,
         })
         if n % 40 == 0 or n == len(items):
-            print(f"[eval:{mode}] {n}/{len(items)} 最近 {item['id']} CER {rep['cer']:.1%}",
+            print(f"[eval:{label}] {n}/{len(items)} 最近 {item['id']} CER {rep['cer']:.1%}",
                   flush=True)
     return results
 
@@ -325,6 +343,11 @@ def summarize(rows: list[dict]) -> dict:
     ins = sum(r["insertions"] for r in used)
     lats = [v for r in used for v in r["latency_ms"]]
     dur = sum(r["prepared_seconds"] for r in used)
+    front_cpu = [r.get("front_cpu_ms", 0.0) for r in used]
+    front_wall = [r.get("front_wall_ms", 0.0) for r in used]
+    front_cpu_s = sum(front_cpu) / 1000.0
+    # ASR 单次耗时（repeat 会对同一 WAV 跑多次，这里取每条均值避免被 repeat 放大）
+    asr_single_s = sum(float(np.mean(r["latency_ms"])) for r in used) / 1000.0
     return {
         "items": len(used),
         "excluded": len(rows) - len(used),
@@ -346,6 +369,13 @@ def summarize(rows: list[dict]) -> dict:
         "vad_silent": sum(1 for r in used if not r["vad_speech"]),
         "empty_hyp": sum(1 for r in used if r["empty_hyp"]),
         "audio_seconds": round(dur, 2),
+        # 前端降噪开销（单核）：rtf=降噪CPU秒/音频秒；vs_asr=降噪CPU/ASR耗时
+        "front_cpu_ms_p95": pct(front_cpu, 95),
+        "front_wall_ms_p50": pct(front_wall, 50),
+        "front_wall_ms_p95": pct(front_wall, 95),
+        "front_cpu_rtf": front_cpu_s / dur if dur else 0.0,
+        "front_cpu_vs_asr": front_cpu_s / asr_single_s if asr_single_s else 0.0,
+        "front_total_p95_ms": pct(lats, 95) + pct(front_wall, 95),
     }
 
 
@@ -422,7 +452,7 @@ def render_md(payload: dict, max_detail: int) -> str:
         f"生成时间 {env['timestamp']} · 引擎 `{env['config']['engine']}`"
         + (f"（whisper `{env['config']['model']}`）" if env["config"]["engine"] == "whisper"
            else "（SenseVoiceSmall int8, sherpa-onnx）")
-        + f" · VAD 策略：{'、'.join(f'`{m}`' for m in names)}",
+        + f" · 策略组合：{'、'.join(f'`{m}`' for m in names)}",
         "",
         "## 1. 冻结口径",
         "",
@@ -432,8 +462,9 @@ def render_md(payload: dict, max_detail: int) -> str:
         "纯噪/数字静音另算「误出字率」",
         f"- 评测参考口径：`{payload['protocol'].get('reference_mode', ref)}`"
         "（不做端点裁剪，CER 不受 VAD 干扰）",
-        "- 产品默认：`adaptive`（可切 `none`/`energy`/`silero`），见 §4",
+        "- 产品默认：VAD `adaptive`、前端降噪 `off`，见 §4 与 §6",
         f"- VAD 参数：{payload['protocol']['vad']}",
+        f"- 前端参数：{payload['protocol'].get('frontends_note', '无')}",
         f"- SNR 定义：{payload['protocol']['snr_definition']}",
         f"- 确定性门限：同一 WAV 重复 {payload['protocol'].get('repeat', 3)} 次，"
         f"CER 极差 < {payload['protocol']['determinism_gate_pt']} pt",
@@ -469,7 +500,7 @@ def render_md(payload: dict, max_detail: int) -> str:
         L += ["", "T1（正常朗读 clean）不退化检查：", "",
               "| 策略 | T1 CER | 相对 energy | T1 裁剪 | 空识别 |",
               "|---|---|---|---|---|"]
-        base = t1.get("energy", {}).get("cer")
+        base = (t1.get("energy") or t1.get(ref) or {}).get("cer")
         for m in names:
             v = t1.get(m)
             if not v:
@@ -504,7 +535,23 @@ def render_md(payload: dict, max_detail: int) -> str:
             p95s.append(f"{gg['latency_p95_ms']:.0f}" if gg else "-")
         L.append(f"| {g['label']} | " + " | ".join(trims + p95s) + " |")
 
-    L += ["", "## 6. 纯噪/静音误出字", "",
+    # 前端降噪开销（单核）：只有真的有前端在跑时才完整列
+    fr_rows = [(m, modes[m]["summary"]) for m in names]
+    L += ["", "## 6. 前端降噪开销（单核 CPU）", "",
+          "RTF=降噪 CPU 秒 / 音频秒（占单核比例）；vs ASR=降噪 CPU / 单次识别耗时；"
+          "总 P95=识别 P95 + 降噪墙钟 P95。", "",
+          "| 组合 | 降噪 RTF | vs ASR | 降噪 CPU P95 ms | 降噪墙钟 P95 ms | 识别 P95 ms | 总 P95 ms |",
+          "|---|---|---|---|---|---|---|"]
+    for m, s in fr_rows:
+        if not any(r.get("front_wall_ms") for r in modes[m]["items"]):
+            L.append(f"| `{m}` | — | — | — | — | {s['latency_p95_ms']:.0f} | "
+                     f"{s['latency_p95_ms']:.0f} |")
+            continue
+        L.append(f"| `{m}` | {s['front_cpu_rtf']:.2%} | {s['front_cpu_vs_asr']:.1%} | "
+                 f"{s['front_cpu_ms_p95']:.0f} | {s['front_wall_ms_p95']:.0f} | "
+                 f"{s['latency_p95_ms']:.0f} | {s['front_total_p95_ms']:.0f} |")
+
+    L += ["", "## 7. 纯噪/静音误出字", "",
           "| 策略 | 片段 | 裸误出字 | 过产品门控后 | 总字数 | 示例 |",
           "|---|---|---|---|---|---|"]
     for m in names:
@@ -516,7 +563,7 @@ def render_md(payload: dict, max_detail: int) -> str:
                  f"{f.get('fired_gated', 0)} ({f.get('rate_gated', 0):.0%}) | "
                  f"{f['chars']} | {ex} |")
 
-    L += ["", "## 7. 确定性复测", ""]
+    L += ["", "## 8. 确定性复测", ""]
     for m in names:
         d = modes[m]["determinism"]
         L.append(f"- `{m}`：最大 CER 极差 {d['max_cer_range_pt']:.3f} pt（门限 "
@@ -525,7 +572,7 @@ def render_md(payload: dict, max_detail: int) -> str:
 
     ref_mode = modes[ref]
     silence = ref_mode.get("silence") or []
-    L += ["", "## 8. 静音/空识别单列（参考口径）", ""]
+    L += ["", "## 9. 静音/空识别单列（参考口径）", ""]
     if silence:
         L += ["| 句子 | 类型 | 参考 | 识别 |", "|---|---|---|---|"]
         for s in silence[:max_detail]:
@@ -538,7 +585,7 @@ def render_md(payload: dict, max_detail: int) -> str:
 
     worst = sorted([r for r in ref_mode["items"] if not r["excluded"]],
                    key=lambda r: r["cer"], reverse=True)[:max_detail]
-    L += ["", f"## 9. 最差 {len(worst)} 句明细（参考口径 `{ref}`）", "",
+    L += ["", f"## 10. 最差 {len(worst)} 句明细（参考口径 `{ref}`）", "",
           "| 句子 | 组 | 参考 | 识别 | CER |", "|---|---|---|---|---|"]
     for r in worst:
         L.append(f"| {r['id']} | {group_label(r)} | {r['ref']} | {r['hyp'] or '（空）'} | "
@@ -583,6 +630,9 @@ def main() -> None:
     ap.add_argument("--vad-margin", type=float, default=10.0, help="energy 模式门限 dB")
     ap.add_argument("--vad-modes", default="none,energy,adaptive,silero",
                     help=f"逗号分隔，可选 {','.join(VAD_MODES)}")
+    ap.add_argument("--frontends", default="off",
+                    help="逗号分隔前端降噪：off / gtcrn[:wet] / dpdfnet[:wet]，"
+                         "如 off,gtcrn:0.5,dpdfnet:0.5（模型缺失会自动下载）")
     ap.add_argument("--compute-device", default="cpu")
     ap.add_argument("--compute-type", default="int8")
     ap.add_argument("--repeat", type=int, default=3, help="同一 WAV 重复次数")
@@ -644,38 +694,52 @@ def main() -> None:
         raise SystemExit(f"未知 --vad-modes：{bad}，可选 {list(VAD_MODES)}")
 
     cfg = frozen_config(args)
+    frontends = [f.strip() for f in args.frontends.split(",") if f.strip()] or ["off"]
+    from whispertype import enhance  # noqa: E402
+
     print(f"[eval] {len(items)} 条 · engine={cfg.engine} itn={cfg.itn} "
-          f"vad={modes} repeat={args.repeat}", flush=True)
+          f"vad={modes} frontends={frontends} repeat={args.repeat}", flush=True)
     asr = make_asr(cfg)
     t0 = time.perf_counter()
     asr.load()
     load_seconds = time.perf_counter() - t0
 
     modes_payload = {}
-    for mode in modes:
-        print(f"\n[eval] ===== {mode} =====", flush=True)
-        rows = evaluate(asr, items, cfg, args.repeat, mode)
-        max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
-        modes_payload[mode] = {
-            "summary": summarize(rows),
-            "groups": build_groups(rows),
-            "determinism": {
-                "repeat": args.repeat,
-                "gate_pt": CER_RANGE_GATE_PT,
-                "max_cer_range_pt": round(max_range, 4),
-                "passed": max_range < CER_RANGE_GATE_PT,
-                "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
-                               for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT],
-            },
-            "false_text": false_text(rows),
-            "silence": [
-                {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
-                 "excluded_reason": r["excluded_reason"]
-                 or ("空识别" if r["empty_hyp"] else None)}
-                for r in rows if r["excluded"] or r["empty_hyp"]
-            ],
-            "items": rows,
-        }
+    for spec in frontends:
+        den = enhance.make_denoiser(spec)
+        if den is not None:
+            t0 = time.perf_counter()
+            den.load()
+            print(f"[eval] 前端 {den.describe()} 装载 {time.perf_counter() - t0:.2f}s "
+                  f"（{enhance.model_path(den.backend)}）", flush=True)
+            den.stats = enhance.Stats()  # 每组重新累计，避免跨组合串账
+        for mode in modes:
+            label = mode if den is None else f"{mode}+{den.describe()}"
+            print(f"\n[eval] ===== {label} =====", flush=True)
+            rows = evaluate(asr, items, cfg, args.repeat, mode, denoiser=den, label=label)
+            max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
+            modes_payload[label] = {
+                "vad_mode": mode,
+                "frontend": "off" if den is None else den.describe(),
+                "summary": summarize(rows),
+                "groups": build_groups(rows),
+                "determinism": {
+                    "repeat": args.repeat,
+                    "gate_pt": CER_RANGE_GATE_PT,
+                    "max_cer_range_pt": round(max_range, 4),
+                    "passed": max_range < CER_RANGE_GATE_PT,
+                    "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
+                                   for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT],
+                },
+                "false_text": false_text(rows),
+                "silence": [
+                    {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
+                     "excluded_reason": r["excluded_reason"]
+                     or ("空识别" if r["empty_hyp"] else None)}
+                    for r in rows if r["excluded"] or r["empty_hyp"]
+                ],
+                "items": rows,
+            }
 
     rss = peak_rss_mb()
     env = {
@@ -707,6 +771,12 @@ def main() -> None:
                    "adaptive=trim(噪声底+0.5×估计SNR，夹3~10dB，裁剪超40%则保留原段)；"
                    "silero=Silero VAD(sherpa-onnx, threshold=0.5)",
             "vad_modes": modes,
+            "frontends": frontends,
+            "frontends_note": (
+                "顺序固定为 VAD 裁剪 -> 降噪干湿混合 y=(1-w)*dry+w*denoised -> 归一化；"
+                "gtcrn=GTCRN（0.5 MB, Apache-2.0）/ dpdfnet=DPDFNet baseline"
+                "（8.8 MB, MIT/Apache-2.0），sherpa-onnx 内置、CPU 单线程"
+            ),
             "reference_mode": REFERENCE_MODE if REFERENCE_MODE in modes else modes[0],
             "silence_policy": "参考为空的样本剔除并单列；空识别计入 CER（按删除）；"
                               "纯噪片段只统计误出字率",
@@ -728,12 +798,14 @@ def main() -> None:
     json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     md_out.write_text(render_md(payload, args.max_detail), encoding="utf-8")
 
-    print("\n策略\tCER\t裁剪\t空识别\t纯噪误出字\tP95ms")
-    for m in modes:
+    print("\n策略\tCER\t裁剪\t空识别\t纯噪误出字\tP95ms\t降噪RTF")
+    for m in modes_payload:
         s = modes_payload[m]["summary"]
         f = modes_payload[m]["false_text"]
-        print(f"{m:<9}{s['cer']:6.1%}\t{s['trim_ratio']:4.0%}\t{s['empty_hyp']:>3}\t"
-              f"{f['fired']}/{f['clips']}\t\t{s['latency_p95_ms']:.0f}")
+        rtf = (f"{s['front_cpu_rtf']:.1%}"
+               if any(r.get("front_wall_ms") for r in modes_payload[m]["items"]) else "—")
+        print(f"{m:<24}{s['cer']:6.1%}\t{s['trim_ratio']:4.0%}\t{s['empty_hyp']:>3}\t"
+              f"{f['fired']}/{f['clips']}\t\t{s['latency_p95_ms']:.0f}\t{rtf}")
     print(f"\n报告：{md_out}\n数据：{json_out}")
 
 
