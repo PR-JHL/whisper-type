@@ -19,25 +19,34 @@ from .audio import TARGET_SR, resample_to
 from .config import MODELS_DIR, Config
 
 SENSEVOICE_REPO = "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+# 同一个仓库给两档权重：int8（默认，230MB）/ fp32（938MB，只用于量化损失对照）
+MODEL_FILES = {"int8": "model.int8.onnx", "float32": "model.onnx"}
 
 
 def model_dir() -> Path:
     return MODELS_DIR / "sensevoice"
 
 
+def model_file(cfg: Config | None = None) -> Path:
+    """按 cfg.compute_type 选权重文件；未知取值回落 int8（产品默认不变）。"""
+    ctype = str(getattr(cfg, "compute_type", "int8") or "int8").lower()
+    return model_dir() / MODEL_FILES.get(ctype, MODEL_FILES["int8"])
+
+
 def ensure_model(cfg: Config | None = None) -> Path:
     """模型不在本地就下载（支持 hf-mirror）。"""
     d = model_dir()
-    model, tokens = d / "model.int8.onnx", d / "tokens.txt"
+    model, tokens = model_file(cfg), d / "tokens.txt"
     if model.exists() and tokens.exists():
         return d
     from huggingface_hub import snapshot_download
 
     endpoint = (cfg.hf_endpoint if cfg else "") or "https://hf-mirror.com"
     os.environ.setdefault("HF_ENDPOINT", endpoint)
-    print(f"[sensevoice] 下载模型到 {d}（约 230MB，首次需要一点时间）", flush=True)
+    size = "约 230MB" if model.name == MODEL_FILES["int8"] else "约 938MB"
+    print(f"[sensevoice] 下载模型 {model.name} 到 {d}（{size}，首次需要一点时间）", flush=True)
     snapshot_download(repo_id=SENSEVOICE_REPO, local_dir=str(d),
-                      allow_patterns=["model.int8.onnx", "tokens.txt"])
+                      allow_patterns=[model.name, "tokens.txt"])
     return d
 
 
@@ -58,9 +67,10 @@ class SenseVoiceASR:
         import sherpa_onnx
 
         d = ensure_model(self.cfg)
-        print(f"[sensevoice] 加载模型（CPU int8，{d}）", flush=True)
+        model = model_file(self.cfg)
+        print(f"[sensevoice] 加载模型（CPU {model.name}，{d}）", flush=True)
         self._rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-            model=str(d / "model.int8.onnx"),
+            model=str(model),
             tokens=str(d / "tokens.txt"),
             num_threads=self.cfg.cpu_threads or 4,
             use_itn=bool(getattr(self.cfg, "itn", True)),

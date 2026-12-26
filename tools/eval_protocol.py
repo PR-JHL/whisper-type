@@ -138,9 +138,9 @@ def model_fingerprint(cfg: Config) -> dict:
         if local:
             path = Path(local) / "model.bin"
     else:
-        from whispertype.sensevoice import model_dir
+        from whispertype.sensevoice import model_file
 
-        path = model_dir() / "model.int8.onnx"
+        path = model_file(cfg)
     return file_fingerprint(path)
 
 
@@ -547,7 +547,8 @@ def render_md(payload: dict, max_detail: int) -> str:
         "",
         f"生成时间 {env['timestamp']} · 引擎 `{env['config']['engine']}`"
         + (f"（whisper `{env['config']['model']}`）" if env["config"]["engine"] == "whisper"
-           else "（SenseVoiceSmall int8, sherpa-onnx）")
+           else f"（SenseVoiceSmall {env['config'].get('compute_type') or 'int8'}，"
+                "sherpa-onnx）")
         + f" · 策略组合：{'、'.join(f'`{m}`' for m in names)}",
         "",
         "## 1. 冻结口径",
