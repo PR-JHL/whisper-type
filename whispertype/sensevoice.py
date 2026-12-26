@@ -89,13 +89,26 @@ class SenseVoiceASR:
         stream = self._rec.create_stream()
         stream.accept_waveform(TARGET_SR, x)
         self._rec.decode_stream(stream)
-        text = str(stream.result.text or "").strip()
+        out = stream.result
+        text = str(out.text or "").strip()
         elapsed = time.perf_counter() - t0
         # 上层只用到「一整句」的结果；这里给一个等价的分段，保持接口一致
         segments = [{"start": 0.0, "end": duration, "text": text,
                      "avg_logprob": 0.0, "no_speech_prob": 0.0}] if text else []
-        return ASRResult(text=text, language=self.cfg.language or "zh",
-                         duration=duration, elapsed=elapsed, segments=segments)
+        # 逐字时间戳 + 语言/事件/情感标签：SenseVoice 不给后验（ys_log_probs 为空），
+        # 置信度只能靠这些可计算量代理，见 confidence.py。
+        return ASRResult(
+            text=text,
+            language=self.cfg.language or "zh",
+            duration=duration,
+            elapsed=elapsed,
+            segments=segments,
+            tokens=list(getattr(out, "tokens", []) or []),
+            timestamps=[float(t) for t in (getattr(out, "timestamps", []) or [])],
+            emotion=getattr(out, "emotion", None),
+            event=getattr(out, "event", None),
+            detected_language=getattr(out, "lang", None),
+        )
 
     def transcribe_file(self, path: str | Path) -> ASRResult:
         from .audio import load_wav

@@ -48,6 +48,19 @@ class Config:
     lexicon_path: str = ""  # 个人词库路径；空 = ~/.whispertype/lexicon.json
     llm_guard: bool = True  # LLM 修正只许同音替换、不许增删信息（低信噪比更严）
 
+    # 置信度与低置信交互（S5）：SenseVoice 没有后验，用 confidence.py 的可计算代理
+    conf_enable: bool = True  # 关掉 = 行为回到 S4（低置信也直接上屏）
+    conf_threshold: float = 0.80  # 低于它不上屏，改给候选/一键重说（S5 在 dev 子集定，见报告）
+    conf_trigger: float = 0.42  # 低于它触发热词二遍（实测触发率 1.5%，要求 <5%）
+    conf_candidates: bool = True  # 低置信时给 2~3 个候选
+    # 高精度档：同一模型把音频加速 1.06× 再解一遍，用两遍一致度校准置信度。
+    # 代价 +1 次解码（本机 P95 约 +180 ms），换来 AUC 0.79→0.93、错误上屏再降一半以上。
+    conf_self: bool = True
+    conf_self_speed: float = 1.06
+    # 可选：换成 whisper tiny 做第二遍（双引擎），实测不如自一致且更慢，默认关
+    conf_dual: bool = False
+    conf_dual_band: float = 0.75  # conf 低于它才补跑第二引擎
+
     # 可选 LLM 后处理（修同音字/补标点）
     llm_enabled: bool = False
     llm_base_url: str = "https://api.deepseek.com"

@@ -36,6 +36,10 @@ def _cfg(args) -> Config:
         "inject": False if getattr(args, "no_inject", False) else None,
         "hud": False if getattr(args, "no_hud", False) else None,
         "llm_enabled": True if getattr(args, "llm", False) else None,
+        "conf_enable": False if getattr(args, "no_conf", False) else None,
+        "conf_threshold": getattr(args, "conf_threshold", None),
+        "conf_self": False if getattr(args, "no_conf_self", False) else None,
+        "conf_dual": True if getattr(args, "conf_dual", False) else None,
     }
     return cfg.merged(**overrides)
 
@@ -120,6 +124,10 @@ def cmd_doctor(args) -> None:
     lex = lexicon.Lexicon.load(lp)
     print(f"个人词库    {lp}：{len(lex)} 条（text_fix={cfg.text_fix}）"
           if len(lex) else f"个人词库    {lp}：无（text_fix={cfg.text_fix}，同音纠错不生效）")
+
+    print(f"置信度      {'开' if cfg.conf_enable else '关'}  拒识阈值 {cfg.conf_threshold:.2f}  "
+          f"二遍触发 {cfg.conf_trigger:.2f}  候选 {'开' if cfg.conf_candidates else '关'}  "
+          f"双引擎 {'开' if cfg.conf_dual else '关'}")
 
     try:
         default = audio.default_input_index()
@@ -319,6 +327,19 @@ def cmd_transcribe(args) -> None:
     text = apply_text_fix(clean(res.text), cfg)
     print(f"\n识别：{text or '（空）'}")
     print(f"音频 {res.duration:.2f}s · 识别 {res.elapsed:.2f}s · RTF {res.rtf:.2f} · 语言 {res.language}")
+    from . import confidence
+
+    conf = confidence.analyze(x, audio.TARGET_SR, text, timestamps=res.timestamps,
+                              emotion=res.emotion, margin_db=cfg.vad_margin_db)
+    if text and cfg.conf_self:
+        # 与产品路径一致：加速 1.06× 再解一遍，用一致度校准
+        res2 = asr.transcribe(confidence.self_pass(x, audio.TARGET_SR, cfg.conf_self_speed))
+        conf = confidence.blend(conf, confidence.agreement(text, clean(res2.text)))
+    print(f"置信度 {conf['score']:.2f}（{conf.get('parts')}）"
+          f"{' · 低置信，产品侧会转候选/重说' if confidence.should_reject(conf, cfg) else ''}")
+    trig = confidence.second_pass(conf, cfg)
+    if trig:
+        print(f"二遍触发：conf {conf['score']:.2f} < {trig['threshold']:.2f}（{trig['reasons']}）")
     if args.ref:
         r = report(args.ref, text)
         print(
@@ -400,6 +421,7 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--text-fix", choices=["off", "exact", "fuzzy"])
     t.add_argument("--lexicon-path")
     t.add_argument("--ref", help="参考文本，用来算 CER")
+    t.add_argument("--no-conf", action="store_true", help="不算置信度（默认算并打印）")
     t.set_defaults(func=cmd_transcribe, no_inject=True)
 
     doc = sub.add_parser("doctor", help="体检：依赖、设备、音量、热键、ASR")
@@ -429,6 +451,12 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--no-inject", action="store_true", help="只识别不输入")
     r.add_argument("--no-hud", action="store_true", help="不开小窗口，只在控制台输出")
     r.add_argument("--llm", action="store_true", help="启用 LLM 后处理（需 API key）")
+    r.add_argument("--no-conf", action="store_true", help="关掉低置信拒识（低置信也直接上屏）")
+    r.add_argument("--conf-threshold", type=float, help="低置信阈值 0~1（默认 0.8）")
+    r.add_argument("--no-conf-self", action="store_true",
+                   help="关掉自一致校准（默认开：低置信时多用一次解码换准确拒识）")
+    r.add_argument("--conf-dual", action="store_true",
+                   help="高精度档改用 whisper tiny 做第二遍（更慢，一般不必）")
     r.set_defaults(func=cmd_run, hud=None)
 
     c = sub.add_parser("config", help="查看/修改配置")

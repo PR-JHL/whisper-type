@@ -4,7 +4,9 @@
 
 接口（只绑定 127.0.0.1，音频不落盘）：
     GET  /health                    -> {"ok":true,"model":"small","uptime":...}
-    POST /transcribe?language=zh    -> 请求体是 16k 单声道 PCM16 WAV，返回 {"text":...}
+    POST /transcribe?language=zh    -> 请求体是 16k 单声道 PCM16 WAV，
+        返回 {"text", "confidence", "rejected", "candidates", "needs_second_pass", ...}
+        低置信时 text 置空、rejected=true，候选放在 candidates 里（S5）
 
 刻意只用标准库：不引入 FastAPI/Flask，DSH 那边拉起一个进程就能用。
 """
@@ -22,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import audio, vad
+from . import audio, confidence, vad
 from .asr import ASR, make_asr
 from .config import Config
 from .textproc import apply_text_fix, clean, is_hallucination, prompt_echo
@@ -100,7 +102,9 @@ class Handler(BaseHTTPRequestHandler):
                 log_line(f"  -> empty (prepared={len(x)/audio.TARGET_SR:.2f}s ratio={ratio:.2f})")
                 self._json(
                     200,
-                    {"text": "", "duration": round(len(x) / audio.TARGET_SR, 2), "reason": "no_speech"},
+                    {"text": "", "duration": round(len(x) / audio.TARGET_SR, 2),
+                     "reason": "no_speech", "confidence": 0.0, "rejected": False,
+                     "candidates": [], "needs_second_pass": False},
                 )
                 return
 
@@ -113,8 +117,23 @@ class Handler(BaseHTTPRequestHandler):
                 text = ""
             else:
                 text = apply_text_fix(text, cfg)
+
+            # S5：置信度代理 + 低置信拒识（不回灌脏文本，改给候选）
+            conf = confidence.analyze(x, audio.TARGET_SR, text, timestamps=res.timestamps,
+                                      emotion=res.emotion, margin_db=cfg.vad_margin_db)
+            if text and getattr(cfg, "conf_self", False):
+                # 自一致校准（与 app.py 同一条路径）：加速 1.06× 再解一遍
+                res2 = asr.transcribe(confidence.self_pass(
+                    x, audio.TARGET_SR, float(getattr(cfg, "conf_self_speed", 1.06) or 1.06)))
+                conf = confidence.blend(conf, confidence.agreement(text, clean(res2.text)))
+            rejected = bool(text) and confidence.should_reject(conf, cfg)
+            cands = confidence.candidates(text, cfg) if rejected else []
+            if rejected:
+                text = ""
+            trigger = confidence.second_pass(conf, cfg)
             log_line(
-                f"  -> ok {res.duration:.2f}s / {elapsed:.2f}s text={json.dumps(text, ensure_ascii=False)}"
+                f"  -> ok {res.duration:.2f}s / {elapsed:.2f}s conf={conf['score']:.2f}"
+                f"{' REJECT' if rejected else ''} text={json.dumps(text, ensure_ascii=False)}"
             )
             self._json(
                 200,
@@ -124,6 +143,13 @@ class Handler(BaseHTTPRequestHandler):
                     "elapsed": round(elapsed, 2),
                     "rtf": round(elapsed / max(1e-6, res.duration), 2),
                     "language": language,
+                    "confidence": conf["score"],
+                    "confidence_parts": conf["parts"],
+                    "self_agree": conf.get("agree"),
+                    "rejected": rejected,
+                    "reason": "low_confidence" if rejected else None,
+                    "candidates": cands,
+                    "needs_second_pass": bool(trigger),
                 },
             )
         except Exception as e:  # 任何解析/推理错误都返回 JSON，方便 DSH 报错

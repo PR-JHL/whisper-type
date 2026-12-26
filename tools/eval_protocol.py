@@ -24,6 +24,11 @@
     python tools/eval_protocol.py --manifest .../manifest.jsonl \
         --vad-modes none,energy,adaptive,silero --repeat 3
 
+置信度与拒识（S5，默认开；加 --conf-self 走自一致校准）：
+    python tools/eval_protocol.py --manifest .../manifest.jsonl \
+        --vad-modes adaptive --confidence rule --conf-self --repeat 1 \
+        --respeak-dir .../bench-local-whisper
+
 只跑前端 A/B（参考口径，S2-2）：
     python tools/eval_protocol.py --manifest .../manifest.jsonl \
         --vad-modes none --frontends off,gtcrn:0.5,dpdfnet:0.5 --repeat 3
@@ -49,7 +54,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
-from whispertype import audio, vad  # noqa: E402
+from whispertype import audio, confidence, vad  # noqa: E402
 from whispertype.asr import make_asr  # noqa: E402
 from whispertype.config import Config  # noqa: E402
 from whispertype.metrics import NORMALIZE_VERSION, NORMALIZE_VERSIONS, normalize, report  # noqa: E402
@@ -64,6 +69,8 @@ DEFAULT_OUT = ROOT / "baseline" / "results_phase0"
 # 识别结果缓存：(组合标签, 句子 id) -> (texts, latencies)
 # 文本侧修正变体共用同一份识别结果，避免重复跑 ASR。
 _HYP_CACHE: dict[tuple, tuple[list[str], list[float]]] = {}
+# 置信度代理要用逐字时间戳/情感标签，跟着识别结果一起缓存（S5）
+_ASR_EXTRA: dict[tuple, dict] = {}
 
 
 def apply_text_fix(text: str, fix: dict | None, lex) -> tuple[str, float]:  # noqa: ANN001
@@ -273,6 +280,9 @@ def frozen_config(args) -> Config:
         compute_device=args.compute_device,
         compute_type=args.compute_type,
         denoise="off",  # 前端只走 --frontends 显式参数，防止本机配置串味
+        conf_enable=getattr(args, "confidence", "rule") == "rule",
+        conf_trigger=float(getattr(args, "conf_trigger", 0.42)),
+        conf_self=bool(getattr(args, "conf_self", False)),
     )
 
 
@@ -305,20 +315,46 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
         prep_seconds = len(x) / audio.TARGET_SR
         # 用裁剪前的原始音频判「VAD 能不能找到语音」，裁剪后判会失真
         speech = vad.has_speech(raw16, audio.TARGET_SR, margin_db=cfg.vad_margin_db)
-        # 产品侧的「没听到说话」门控（与 VAD 策略无关）：原始音频有语音且裁剪后不太短
-        gate_pass = bool(speech and prep_seconds >= 0.2)
+        speech_ratio = vad.speech_ratio(x, audio.TARGET_SR, cfg.vad_margin_db)
+        # 产品侧「没听到说话」门控（与 app.py/server.py 同一条规则）：
+        # 原始音频有语音 + 裁剪后不太短 + 说话帧占比够
+        gate_pass = bool(speech and prep_seconds >= 0.2 and speech_ratio >= 0.06)
 
         # 缓存键必须带 wav 路径：不同源目录的句子 id 会重名
         cache_key = (recog_key or mode, item["wav_path"])
         if cache_key in _HYP_CACHE:
             texts, latencies = _HYP_CACHE[cache_key]
+            extra = _ASR_EXTRA.get(cache_key, {})
         else:
             texts, latencies = [], []
+            extra = {}
             for _ in range(max(1, repeat)):
                 res = asr.transcribe(x)
                 texts.append(clean(res.text))
                 latencies.append(res.elapsed * 1000.0)
+                extra = {"timestamps": list(res.timestamps), "emotion": res.emotion}
             _HYP_CACHE[cache_key] = (texts, latencies)
+            _ASR_EXTRA[cache_key] = extra
+
+        # 置信度代理（S5）：只依赖音频 + 原始识别结果，与文本侧变体无关
+        conf = None
+        conf_ms = 0.0
+        self_ms = 0.0
+        self_agree = None
+        if getattr(cfg, "conf_enable", False):
+            t_c = time.thread_time()
+            conf = confidence.analyze(x, audio.TARGET_SR, texts[0],
+                                      timestamps=extra.get("timestamps"),
+                                      emotion=extra.get("emotion"),
+                                      margin_db=cfg.vad_margin_db)
+            conf_ms = (time.thread_time() - t_c) * 1000.0
+            if getattr(cfg, "conf_self", False) and texts[0]:
+                t_s = time.perf_counter()
+                res2 = asr.transcribe(confidence.self_pass(
+                    x, audio.TARGET_SR, float(getattr(cfg, "conf_self_speed", 1.06))))
+                self_ms = (time.perf_counter() - t_s) * 1000.0
+                self_agree = confidence.agreement(texts[0], clean(res2.text))
+                conf = confidence.blend(conf, self_agree)
 
         cers, cers_v2, fix_ms, fixed_texts = [], [], 0.0, []
         for raw in texts:
@@ -369,6 +405,13 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
             "fix_ms": round(fix_ms / max(1, len(texts)), 3),
             "front_cpu_ms": round(front_cpu_ms, 2),
             "front_wall_ms": round(front_wall_ms, 2),
+            "conf": None if conf is None else conf["score"],
+            "conf_parts": None if conf is None else conf["parts"],
+            "conf_feats": None if conf is None else conf["features"],
+            "conf_reasons": None if conf is None else conf["reasons"],
+            "conf_ms": round(conf_ms, 3),
+            "self_agree": None if self_agree is None else round(self_agree, 4),
+            "self_ms": round(self_ms, 2),
             "excluded": excluded,
             "excluded_reason": "纯噪/静音" if is_silence else ("静音参考" if excluded else None),
             "empty_hyp": not hyp_norm,
@@ -429,6 +472,12 @@ def summarize(rows: list[dict]) -> dict:
         "fix_ms_p50": pct(fixes, 50),
         "fix_ms_p95": pct(fixes, 95),
         "text_total_p95_ms": pct(lats, 95) + pct(fixes, 95),
+        # 置信度（S5）：均值越高越可信；conf_ms 是代理计算本身的耗时
+        "conf_mean": float(np.mean([r["conf"] for r in used if r.get("conf") is not None]))
+        if any(r.get("conf") is not None for r in used) else None,
+        "conf_ms_p95": pct([r.get("conf_ms") or 0.0 for r in used], 95),
+        "self_ms_p50": pct([r.get("self_ms") or 0.0 for r in used], 50),
+        "self_ms_p95": pct([r.get("self_ms") or 0.0 for r in used], 95),
     }
 
 
@@ -514,6 +563,189 @@ def false_text(rows: list[dict]) -> dict:
     }
 
 
+# ---------------------------------------------------------------- 置信度（S5）
+
+# 判「不可上屏」的句级阈值：CER ≥ 20% 基本没法用（人名地名整词错、丢半句），
+# 单个同音字错（CER 1/12≈8%）不在此列，产品上允许。
+GROSS_CER = 0.20
+
+
+def auc_score(scores: list[float], labels: list[int]) -> float | None:
+    """AUC，正类 = 正确（label 0 表示错）。等于 P(对的分 > 错的分) 的采样估计。"""
+    if not scores or len(set(labels)) < 2:
+        return None
+    s = np.asarray(scores, dtype=float)
+    y = np.asarray(labels, dtype=int)
+    pos, neg = s[y == 0], s[y == 1]
+    if pos.size == 0 or neg.size == 0:
+        return None
+    gt = float(np.mean(pos[:, None] > neg[None, :]))
+    eq = float(np.mean(pos[:, None] == neg[None, :]))
+    return round(gt + 0.5 * eq, 4)
+
+
+def _displayed(r: dict, thr: float | None) -> bool:
+    """产品口径的「上屏」：过 VAD 门控、文本非空、且置信度过线。"""
+    if not r.get("gate_pass") or r["empty_hyp"]:
+        return False
+    if thr is None:
+        return True
+    return float(r.get("conf") or 0.0) >= thr
+
+
+def conf_metrics(rows: list[dict], thr: float, trigger: float) -> dict:
+    """置信度分档指标：AUC、错误上屏率、拒识率、静音幻觉、二遍触发率。"""
+    used = [r for r in rows if not r["excluded"] and r.get("conf") is not None]
+    if not used:
+        return {}
+    wrong = [r for r in used if r["cer_v2"] > 0]
+    gross = [r for r in used if r["cer_v2"] >= GROSS_CER]
+    correct = [r for r in used if r["cer_v2"] == 0]
+    base_wrong = sum(1 for r in wrong if _displayed(r, None))
+    suv_wrong = sum(1 for r in wrong if _displayed(r, thr))
+    base_gross = sum(1 for r in gross if _displayed(r, None))
+    suv_gross = sum(1 for r in gross if _displayed(r, thr))
+    kept = sum(1 for r in correct if _displayed(r, thr))
+    correct_base = [r for r in correct if _displayed(r, None)]
+    kept_base = sum(1 for r in correct_base if _displayed(r, thr))
+    confs = [float(r["conf"]) for r in used]
+    gated = [r for r in used if _displayed(r, None)]  # 有文本且过了产品门控
+    rejected_conf = [r for r in gated if float(r["conf"]) < thr]
+    trig = [r for r in used if float(r["conf"]) < trigger]
+    trig_wrong = [r for r in trig if r["cer_v2"] >= GROSS_CER]
+    silence = [r for r in rows if r.get("is_silence")]
+    bands: dict[str, dict] = {}
+    for r in used:
+        key = "clean" if r.get("snr_db") is None else f"{r['snr_db']:+d}dB"
+        b = bands.setdefault(key, {"items": 0, "rejected": 0, "wrong": 0, "wrong_displayed": 0})
+        b["items"] += 1
+        b["rejected"] += 0 if _displayed(r, thr) else 1
+        if r["cer_v2"] >= GROSS_CER:
+            b["wrong"] += 1
+            b["wrong_displayed"] += 1 if _displayed(r, thr) else 0
+    for b in bands.values():
+        b["reject_rate"] = round(b["rejected"] / max(1, b["items"]), 4)
+        b["wrong_displayed_rate"] = round(b["wrong_displayed"] / max(1, b["wrong"]), 4)
+    return {
+        "items": len(used),
+        "threshold": round(thr, 4),
+        "trigger_threshold": round(trigger, 4),
+        "conf_mean": round(float(np.mean(confs)), 4),
+        "conf_p10": round(float(np.percentile(confs, 10)), 4),
+        "auc": auc_score(confs, [0 if r["cer_v2"] == 0 else 1 for r in used]),
+        "auc_gross": auc_score(confs, [0 if r["cer_v2"] < GROSS_CER else 1 for r in used]),
+        "wrong": len(wrong),
+        "wrong_displayed_base": base_wrong,
+        "wrong_displayed": suv_wrong,
+        "wrong_displayed_rel": round((suv_wrong - base_wrong) / max(1, base_wrong), 4),
+        "gross": len(gross),
+        "gross_displayed_base": base_gross,
+        "gross_displayed": suv_gross,
+        "gross_displayed_rel": round((suv_gross - base_gross) / max(1, base_gross), 4),
+        "correct": len(correct),
+        "correct_base": len(correct_base),
+        "correct_kept": kept_base,
+        "correct_kept_rate": round(kept_base / max(1, len(correct_base)), 4),
+        # 拒识只算「本来有文本可上屏、被置信度拦下」的；空输出单列（那是模型没识别出，不是置信度拒识）
+        "gated_text": len(gated),
+        "rejected_conf": len(rejected_conf),
+        "reject_rate": round(len(rejected_conf) / max(1, len(gated)), 4),
+        "empty_output": sum(1 for r in used if r.get("gate_pass") and r["empty_hyp"]),
+        "silence_items": len(silence),
+        "silence_displayed": sum(1 for r in silence if _displayed(r, thr)),
+        "silence_displayed_base": sum(1 for r in silence if _displayed(r, None)),
+        "trigger_items": len(trig),
+        "trigger_rate": round(len(trig) / len(used), 4),
+        "trigger_gross_recall": round(len(trig_wrong) / max(1, len(gross)), 4),
+        "by_snr": bands,
+    }
+
+
+def conf_dev_rows(rows: list[dict]) -> list[dict]:
+    """选阈值用的 dev 子集：优先噪声 tuning 切分，其次所有带 SNR 的行。"""
+    used = [r for r in rows if not r["excluded"] and r.get("conf") is not None]
+    tun = [r for r in used if r.get("noise_split") == "tuning"]
+    if tun:
+        return tun
+    snr = [r for r in used if r.get("snr_db") is not None]
+    return snr or used
+
+
+def tune_conf_threshold(rows: list[dict], trigger: float,
+                        keep_floor: float = 0.90, t1_floor: float = 0.98) -> tuple[float, list]:
+    """在 dev 子集上选「拒识阈值」。
+
+    目标：把「错误上屏」压到最低；硬约束：正确句保留率 ≥ keep_floor、
+    T1（正常朗读 clean）保留率 ≥ t1_floor、纯噪上屏 0。
+    只用一个阈值，不做逐特征拟合（避免在小数据上过拟合）。
+    """
+    dev = conf_dev_rows(rows)
+    t1 = [r for r in rows if r.get("source") == "normal" and r.get("snr_db") is None
+          and not r["excluded"] and r.get("conf") is not None and not r.get("is_silence")]
+    silence = [r for r in rows if r.get("is_silence")]
+    curve, best = [], None
+    for t in np.arange(0.20, 0.901, 0.01):
+        t = round(float(t), 3)
+        wrong_disp = sum(1 for r in dev if r["cer_v2"] >= GROSS_CER and _displayed(r, t))
+        # 正确保留率只在「本来能上屏」的句子上算（门控拦下的不算置信度的账）
+        correct = [r for r in dev if r["cer_v2"] == 0 and _displayed(r, None)]
+        kept = sum(1 for r in correct if _displayed(r, t))
+        keep_rate = kept / max(1, len(correct))
+        t1_base = [r for r in t1 if _displayed(r, None)]
+        t1_rate = sum(1 for r in t1_base if _displayed(r, t)) / max(1, len(t1_base))
+        sil = sum(1 for r in silence if _displayed(r, t))
+        curve.append({"threshold": t, "wrong_displayed": wrong_disp,
+                      "correct_kept_rate": round(keep_rate, 4),
+                      "t1_kept_rate": round(t1_rate, 4), "silence_displayed": sil})
+        if keep_rate < keep_floor or t1_rate < t1_floor or sil > 0:
+            continue
+        if best is None or wrong_disp < best[1]:
+            best = (t, wrong_disp)
+    if best is None:  # 约束太紧：退回「正确保留率最高的那档」
+        best = (0.5, sum(1 for r in dev if r["cer_v2"] >= GROSS_CER and _displayed(r, 0.5)))
+    return float(best[0]), curve
+
+
+def respeak_metrics(asr, cfg: Config, rows: list[dict], thr: float,
+                    respeak_dir: Path) -> dict:
+    """拒识后「重说」的成功率（代理）。
+
+    容器里没法真的让用户重说，用同一句的**干净气声录音**代替「更清楚地说一遍」：
+    对每个被拒识的样本，拿 <id>.wav 重新识别，看是否「接受且完全正确」。
+    真机验证时换成真实重录。
+    """
+    rejected = [r for r in rows if not r["excluded"] and r.get("conf") is not None
+                and not _displayed(r, thr) and (Path(respeak_dir) / f"{r['id']}.wav").exists()]
+    ok = usable = accepted = 0
+    cers = []
+    for r in rejected:
+        p = Path(respeak_dir) / f"{r['id']}.wav"
+        rec = audio.load_wav(p)
+        x = audio.prepare(rec.samples, rec.samplerate, cfg, vad_mode="adaptive")
+        res = asr.transcribe(x)
+        text = clean(res.text)
+        conf = confidence.analyze(x, audio.TARGET_SR, text, timestamps=res.timestamps,
+                                  emotion=res.emotion, margin_db=cfg.vad_margin_db)
+        take = float(conf["score"]) >= thr and text
+        accepted += 1 if take else 0
+        cer_v2 = report(r["ref"], text, NORMALIZE_VERSION)["cer"]
+        cers.append(cer_v2)
+        ok += 1 if (take and cer_v2 == 0) else 0
+        # 「可用」= 上屏且 CER ≤10%（一两个字错的口述仍能直接用）
+        usable += 1 if (take and cer_v2 <= 0.10) else 0
+    return {
+        "dir": str(respeak_dir),
+        "rejected": len(rejected),
+        "accepted": accepted,
+        "correct": ok,
+        "usable": usable,
+        "cer_p50": round(float(np.percentile(cers, 50)), 4) if cers else None,
+        "success_rate": round(ok / len(rejected), 4) if rejected else None,
+        "usable_rate": round(usable / len(rejected), 4) if rejected else None,
+        "accept_rate": round(accepted / len(rejected), 4) if rejected else None,
+    }
+
+
 def t1_of(groups: list[dict]) -> dict | None:
     """T1 = 正常朗读 clean 档（口述基线）。"""
     rows = [g for g in groups if g["source"] == "normal" and g["snr_db"] is None
@@ -566,6 +798,14 @@ def render_md(payload: dict, max_detail: int) -> str:
         f"- 前端参数：{payload['protocol'].get('frontends_note', '无')}",
         f"- 文本侧修正：{'、'.join(payload['protocol'].get('text_fixes') or ['off'])}"
         f"（词库 {payload['protocol'].get('lexicon_terms', 0)} 条）",
+        "- 置信度（S5）：" + (
+            f"`rule`，拒识阈值 `{payload['protocol']['confidence']['threshold']}`"
+            f"（dev 子集选，约束：正确保留 ≥90%、T1 ≥98%、纯噪上屏 0），"
+            f"二遍触发阈值 `{payload['protocol']['confidence']['trigger']}`"
+            + ("，自一致校准 `开`（+1 次解码）"
+               if payload['protocol']['confidence'].get('self_confirm') else "")
+            if (payload['protocol'].get('confidence') or {}).get('enabled')
+            else "`off`（不计算，报告里也没有拒识指标）"),
         f"- SNR 定义：{payload['protocol']['snr_definition']}",
         f"- 确定性门限：同一 WAV 重复 {payload['protocol'].get('repeat', 3)} 次，"
         f"CER 极差 < {payload['protocol']['determinism_gate_pt']} pt",
@@ -721,6 +961,56 @@ def render_md(payload: dict, max_detail: int) -> str:
             L.append(f"| `{m}` | {v['vocab_size']} | {v['occurrences']} | {v['hit']} | "
                      f"{v['recall']:.1%} | {miss} |")
 
+    # S5：置信度与拒识
+    if any(modes[m].get("confidence") for m in names):
+        L += ["", "## 13. 置信度与拒识（S5）", "",
+              "`AUC` 正类=正确句（越大越好）；`错误上屏`只算 CER ≥ "
+              f"{GROSS_CER:.0%} 的句子（单个同音字错不算「错误上屏」）；"
+              "`拒识`=过 VAD 门控后被置信度拦下、" "改走候选/重说的比例。", "",
+              "| 策略 | 阈值 | AUC(全部) | AUC(≥20%) | 错误上屏(无→有) | 相对 | 正确保留 | 拒识率 | 静音上屏 | 触发率 | 触发召回 |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for m in names:
+            c = modes[m].get("confidence")
+            if not c:
+                continue
+            L.append(
+                f"| `{m}` | {c['threshold']:.2f} | {_fmt(c.get('auc'))} | {_fmt(c.get('auc_gross'))} | "
+                f"{c['gross_displayed']}/{c['gross']}（无置信度 {c['gross_displayed_base']}） | "
+                f"{c['gross_displayed_rel']:+.0%} | {c['correct_kept_rate']:.0%} | "
+                f"{c['reject_rate']:.0%} | {c['silence_displayed']}/{c['silence_items']} | "
+                f"{c['trigger_rate']:.1%} | {c['trigger_gross_recall']:.0%} |"
+            )
+        c0 = modes[ref].get("confidence") or {}
+        if c0.get("by_snr"):
+            L += ["", "### 13.1 分 SNR 档拒识率（参考口径 `" + ref + "`）", "",
+                  "| SNR 档 | 句数 | 拒识率 | 不可用句上屏率 |", "|---|---|---|---|"]
+            for k in sorted(c0["by_snr"], key=lambda x: (x == "clean", x)):
+                b = c0["by_snr"][k]
+                L.append(f"| {k} | {b['items']} | {b['reject_rate']:.0%} | "
+                         f"{b['wrong_displayed_rate']:.0%}（{b['wrong_displayed']}/{b['wrong']}） |")
+        rs = modes[ref].get("respeak")
+        if rs:
+            ok = "—" if rs.get("success_rate") is None else f"{rs['success_rate']:.0%}"
+            usable = "—" if rs.get("usable_rate") is None else f"{rs['usable_rate']:.0%}"
+            L += ["", "### 13.2 拒识后重说成功率（代理：同句干净气声重录）", "",
+                  f"- 重说集：`{rs['dir']}`；被拒识 {rs['rejected']} 句，重录后接受 "
+                  f"{rs['accepted']} 句；完全正确 **{rs['correct']} 句 → {ok}**，"
+                  f"可用（CER ≤10%）**{rs.get('usable', 0)} 句 → {usable}**；重录后 CER 中位 "
+                  f"{rs.get('cer_p50')}",
+                  "- 容器里无法真的让人重说，这里用「同一句的干净气声录音」代替"
+                  "「再说一遍」；该录音自身 CER 约 12%，所以「完全正确」这一列偏悲观；"
+                  "真机需换成真实重录。"]
+        L += ["", "### 13.3 阈值曲线（dev 子集，用于核对阈值选择）", ""]
+        curve = c0.get("threshold_curve") or []
+        if curve:
+            L += ["| 阈值 | 错误上屏 | 正确保留 | T1 保留 | 静音上屏 |", "|---|---|---|---|---|"]
+            for row in curve[:: max(1, len(curve) // 12)]:
+                L.append(f"| {row['threshold']:.2f} | {row['wrong_displayed']} | "
+                         f"{row['correct_kept_rate']:.0%} | {row['t1_kept_rate']:.0%} | "
+                         f"{row['silence_displayed']} |")
+        else:
+            L.append("（阈值由 `--conf-threshold` 指定，未做自动搜索）")
+
     L.append("")
     return "\n".join(L)
 
@@ -807,6 +1097,16 @@ def main() -> None:
     ap.add_argument("--vocab", help="词表召回用的词表文件（每行一个词）")
     ap.add_argument("--compute-device", default="cpu")
     ap.add_argument("--compute-type", default="int8")
+    ap.add_argument("--confidence", default="rule", choices=["rule", "off"],
+                    help="置信度代理（S5）：rule=算 confidence 并出拒识指标；off=不启用")
+    ap.add_argument("--conf-threshold", type=float, default=0.0,
+                    help="拒识阈值；0 = 在 dev 子集上自动选（正确保留≥90%%、T1≥98%%、纯噪 0）")
+    ap.add_argument("--conf-trigger", type=float, default=0.42,
+                    help="热词二遍触发阈值（要求触发率 <5%%）")
+    ap.add_argument("--conf-self", action="store_true",
+                    help="置信度加一档自一致：同一模型加速 1.06× 再解一遍（+1 次解码）")
+    ap.add_argument("--respeak-dir",
+                    help="重说成功率代理：同句干净录音目录（如 bench-local-whisper）")
     ap.add_argument("--repeat", type=int, default=3, help="同一 WAV 重复次数")
     ap.add_argument("--limit", type=int, default=0, help="只评测前 N 句")
     ap.add_argument("--max-detail", type=int, default=15)
@@ -927,6 +1227,29 @@ def main() -> None:
                 }
 
     rss = peak_rss_mb()
+    conf_on = args.confidence == "rule"
+    thr = 0.0
+    curve: list = []
+    if conf_on:
+        ref_rows = modes_payload[modes[0]]["items"]
+        if args.conf_threshold > 0:
+            thr = float(args.conf_threshold)
+        else:
+            thr, curve = tune_conf_threshold(ref_rows, args.conf_trigger)
+        print(f"[eval] 置信度阈值 {thr:.2f}（触发 {args.conf_trigger:.2f}，"
+              f"{'手动指定' if args.conf_threshold > 0 else 'dev 子集自动选'}）", flush=True)
+        for m in modes_payload:
+            modes_payload[m]["confidence"] = conf_metrics(modes_payload[m]["items"],
+                                                          thr, args.conf_trigger)
+            modes_payload[m]["confidence"]["threshold_curve"] = curve if m == modes[0] else []
+        if args.respeak_dir:
+            t0 = time.perf_counter()
+            rs = respeak_metrics(asr, cfg, modes_payload[modes[0]]["items"], thr,
+                                 Path(args.respeak_dir).expanduser())
+            rs["seconds"] = round(time.perf_counter() - t0, 1)
+            modes_payload[modes[0]]["respeak"] = rs
+            print(f"[eval] 重说代理 {rs['rejected']} 句：接受 {rs['accepted']}，"
+                  f"正确 {rs['correct']}（{rs['success_rate']}）", flush=True)
     env = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "python": platform.python_version(),
@@ -973,6 +1296,15 @@ def main() -> None:
             "snr_definition": "语音活动帧 RMS（20ms 帧、噪声底 +10dB 以上）",
             "determinism_gate_pt": CER_RANGE_GATE_PT,
             "repeat": args.repeat,
+            "confidence": {
+                "enabled": conf_on,
+                "threshold": round(thr, 4),
+                "trigger": args.conf_trigger,
+                "self_confirm": bool(getattr(args, "conf_self", False)),
+                "gross_cer": GROSS_CER,
+                "proxy": "长度比/重复率/静默字/字间空档/emotion/SNR（confidence.py，无后验）",
+                "respeak_dir": args.respeak_dir,
+            },
         },
         "env": env,
         "model": model_fingerprint(cfg),

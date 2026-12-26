@@ -75,6 +75,12 @@ class ASRResult:
     duration: float  # 音频时长（秒）
     elapsed: float  # 识别耗时（秒）
     segments: list[dict] = field(default_factory=list)
+    # 逐字时间戳与 SenseVoice 的语言/事件/情感标签（S5 置信度代理用；whisper 不带）
+    tokens: list[str] = field(default_factory=list)
+    timestamps: list[float] = field(default_factory=list)
+    emotion: str | None = None
+    event: str | None = None
+    detected_language: str | None = None
 
     @property
     def rtf(self) -> float:
