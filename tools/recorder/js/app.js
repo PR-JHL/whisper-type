@@ -35,6 +35,8 @@ const state = {
   noise: null,
   active: null,
   flash: null,
+  upload: { baseUrl: '', token: '' },
+  uploads: new Map(),
 };
 
 let store = null;
@@ -105,15 +107,22 @@ async function init() {
   state.skipped = new Set(Array.isArray(skipped) ? skipped : []);
   for (const t of await store.allTakes()) state.takes.set(t.key, t);
   state.noise = await store.getKV('noise', null);
+  const up = await store.getKV('upload', null);
+  if (up && typeof up === 'object') Object.assign(state.upload, up);
+  for (const row of await store.allUploads()) state.uploads.set(row.key, row);
 
   $('keepRaw').checked = !!state.settings.keepRaw;
   $('autoNext').value = state.settings.autoNext || 'pair';
   $('zipRoot').value = state.settings.zipRoot || 'bench-real';
+  $('upBase').value = state.upload.baseUrl || '';
+  $('upToken').value = state.upload.token || '';
   $('custText').value = state.custom ? state.sentences.map((s) => `${s.id}\t${s.category}\t${s.text}`).join('\n') : '';
 
   bindUI();
   sizeMeter();
   paintAll();
+  paintUpload();
+  if (uploadEnabled()) pumpUploads();
 
   if (!window.isSecureContext) banner('<b>不是安全上下文</b>：' + escapeHtml(insecureReason()) + ' 请用 HTTPS 或 localhost 打开。', 'err', 'secure');
   if (!isSupported()) banner('<b>浏览器不支持网页录音</b>（需要 Web Audio + getUserMedia）。请换 Chrome / Safari 新版本。', 'err', 'support');
@@ -187,6 +196,23 @@ function bindUI() {
   };
   $('custReset').onclick = resetSentences;
   $('clearBtn').onclick = clearAll;
+
+  $('upSave').onclick = saveUploadSettings;
+  $('upRetry').onclick = () => {
+    if (!uploadEnabled()) {
+      $('upInfo').innerHTML = '<span class="warn">先填服务器地址再重试。</span>';
+      return;
+    }
+    for (const row of state.uploads.values()) {
+      if (row.state !== 'done') {
+        row.attempts = 0;
+        if (row.state !== 'duplicate') row.state = 'pending';
+      }
+    }
+    pumpUploads(true);
+  };
+  $('upAll').onclick = uploadAllLocal;
+  window.addEventListener('online', () => pumpUploads());
 
   document.addEventListener('keydown', (e) => {
     const tag = (e.target && e.target.tagName) || '';
@@ -276,15 +302,16 @@ function paintCard() {
     btn.classList.remove('on');
   }
 
+  const up = uploadSuffix(key);
   if (state.flash) {
-    setStatus(state.flash);
+    setStatus(state.flash + up);
   } else if (take) {
     const st = take.meta;
     const flags = st.flags || [];
     const flagHtml = flags.length
       ? ' · <span class="warn">' + flags.map((f) => FLAG_TEXT[f] || f).join('，') + '</span>'
       : ' · <span class="ok">正常</span>';
-    setStatus(`${modeInfo(state.mode).label} 已录：${st.duration.toFixed(1)} s · ${st.rmsDbfs.toFixed(0)} dBFS · 峰值 ${st.peakDbfs.toFixed(0)} dBFS${flagHtml}`);
+    setStatus(`${modeInfo(state.mode).label} 已录：${st.duration.toFixed(1)} s · ${st.rmsDbfs.toFixed(0)} dBFS · 峰值 ${st.peakDbfs.toFixed(0)} dBFS${flagHtml}${up}`);
   } else if (state.skipped.has(key)) {
     setStatus('<span class="warn">这句已标记跳过</span>，随时可以回来补录。');
   } else {
@@ -489,6 +516,7 @@ async function stopTake(fromHidden) {
   paintAll();
   drawMeter(0, 0);
   $('timer').textContent = stats.duration.toFixed(1) + ' s';
+  enqueueUpload(take);
 }
 
 function micSummary(s, nativeRate) {
@@ -958,6 +986,271 @@ async function finishNoise() {
   }
 }
 
+/* ---------- 可选上传通道 ---------- */
+
+const UPLOAD_TEXT = { pending: '排队中', uploading: '上传中', done: '已上传', failed: '失败', duplicate: '服务器已有' };
+let pumping = false;
+let retryTimer = 0;
+
+function uploadBase() {
+  return (state.upload.baseUrl || '').trim();
+}
+
+function uploadEnabled() {
+  return !!uploadBase();
+}
+
+/** 用户可能填 https://host、https://host/、或完整的 /api/upload */
+function uploadEndpoint(base) {
+  let b = String(base || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(b)) b = 'https://' + b;
+  return /\/api\/upload$/.test(b) ? b : b + '/api/upload';
+}
+
+function uploadPingUrl(base) {
+  return uploadEndpoint(base).replace(/\/api\/upload$/, '/api/ping');
+}
+
+function uploadHeaders() {
+  return {
+    Authorization: 'Bearer ' + (state.upload.token || ''),
+    'Content-Type': 'audio/wav',
+  };
+}
+
+function uploadSuffix(key) {
+  if (!uploadEnabled()) return '';
+  const row = state.uploads.get(key);
+  if (!row) return '';
+  const cls = row.state === 'done' ? 'ok' : row.state === 'failed' ? 'err' : 'warn';
+  const text = UPLOAD_TEXT[row.state] || row.state;
+  return `\n上传：<span class="${cls}">${text}</span>${row.error ? '（' + escapeHtml(row.error) + '）' : ''}`;
+}
+
+/** 单段上传，返回队列状态片段 */
+async function uploadTake(take, overwrite) {
+  const url = new URL(uploadEndpoint(uploadBase()));
+  url.searchParams.set('mode', take.mode);
+  url.searchParams.set('id', take.id);
+  url.searchParams.set('ref', take.ref || '');
+  url.searchParams.set('category', take.category || '');
+  url.searchParams.set('meta', JSON.stringify(take.meta || {}));
+  if (overwrite) url.searchParams.set('overwrite', '1');
+
+  let res;
+  try {
+    res = await fetch(url.toString(), { method: 'POST', headers: uploadHeaders(), body: take.blob });
+  } catch (e) {
+    return { state: 'failed', network: true, error: '连不上服务器（' + msgOf(e) + '）' };
+  }
+  let body = null;
+  try {
+    body = await res.json();
+  } catch (e) {
+    body = null;
+  }
+  const detail = body && body.message ? String(body.message) : '';
+  if (res.ok) return { state: 'done', httpStatus: res.status, error: '', path: (body && body.file) || '' };
+  if (res.status === 409) return { state: 'duplicate', httpStatus: 409, error: '服务器已有该 id，未覆盖' };
+  if (res.status === 401 || res.status === 403) {
+    return { state: 'failed', httpStatus: res.status, auth: true, error: '口令不对（' + res.status + '），检查设置里的口令' };
+  }
+  if (res.status === 404) return { state: 'failed', httpStatus: 404, fatal: true, error: '地址不对（404），检查服务器地址' };
+  if (res.status === 413) return { state: 'failed', httpStatus: 413, fatal: true, error: '超过服务器大小限制（413）' };
+  if (res.status === 415 || res.status === 422) {
+    return { state: 'failed', httpStatus: res.status, fatal: true, error: '服务器拒收：' + (detail || '不是 16 kHz 单声道 WAV') };
+  }
+  return { state: 'failed', httpStatus: res.status, error: '服务器错误（' + res.status + '）' + (detail ? '：' + detail : '') };
+}
+
+async function enqueueUpload(take) {
+  if (!uploadEnabled() || !take || !take.blob || !store) return;
+  if (take.key === 'noise') return; // 噪声段不自动上传
+  const row = {
+    key: take.key,
+    mode: take.mode,
+    id: take.id,
+    state: 'pending',
+    error: '',
+    httpStatus: 0,
+    attempts: 0,
+    overwrite: false,
+    updatedAt: new Date().toISOString(),
+  };
+  state.uploads.set(take.key, row);
+  await store.putUpload(row);
+  paintUpload();
+  paintCard();
+  pumpUploads();
+}
+
+async function pumpUploads() {
+  if (pumping || !uploadEnabled() || !store) return;
+  pumping = true;
+  try {
+    const rows = [...state.uploads.values()].filter((r) => r.state !== 'done' && r.state !== 'duplicate');
+    for (const row of rows) {
+      const take = state.takes.get(row.key);
+      if (!take) {
+        state.uploads.delete(row.key);
+        await store.delUpload(row.key);
+        continue;
+      }
+      row.state = 'uploading';
+      row.attempts = (row.attempts || 0) + 1;
+      await store.putUpload(row);
+      paintUpload();
+      const result = await uploadTake(take, row.overwrite === true);
+      Object.assign(row, result);
+      row.updatedAt = new Date().toISOString();
+      if (result.state === 'done') {
+        row.overwrite = false;
+        row.error = '';
+      }
+      await store.putUpload(row);
+      paintUpload();
+      paintCard();
+      if (result.auth) break; // 口令错了就别继续打服务器
+    }
+  } finally {
+    pumping = false;
+  }
+  scheduleRetry();
+}
+
+function scheduleRetry() {
+  clearTimeout(retryTimer);
+  if (!uploadEnabled()) return;
+  const retryable = [...state.uploads.values()].filter(
+    (r) => r.state === 'failed' && !r.auth && !r.fatal && (r.attempts || 0) < 4,
+  );
+  if (!retryable.length) return;
+  const attempts = Math.min(...retryable.map((r) => r.attempts || 1));
+  const delay = Math.min(60000, 3000 * Math.pow(2, Math.max(0, attempts - 1)));
+  retryTimer = setTimeout(() => pumpUploads(), delay);
+}
+
+async function retryUpload(key, overwrite) {
+  const row = state.uploads.get(key);
+  if (!row) return;
+  row.overwrite = !!overwrite;
+  row.state = 'pending';
+  row.error = '';
+  row.attempts = 0;
+  row.auth = false;
+  row.fatal = false;
+  await store.putUpload(row);
+  paintUpload();
+  pumpUploads();
+}
+
+async function saveUploadSettings() {
+  const base = $('upBase').value.trim();
+  const token = $('upToken').value;
+  state.upload.baseUrl = base;
+  state.upload.token = token;
+  await store.setKV('upload', { baseUrl: base, token });
+  paintUpload();
+  paintCard();
+  if (!base) {
+    $('upInfo').innerHTML = '已关闭上传：以后录音只存本机。';
+    return;
+  }
+  $('upInfo').textContent = '正在测试连接…';
+  try {
+    const res = await fetch(uploadPingUrl(base), {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token },
+    });
+    if (res.ok) {
+      $('upInfo').innerHTML = '<span class="ok">连接正常，口令校验通过</span>';
+    } else if (res.status === 401 || res.status === 403) {
+      $('upInfo').innerHTML = '<span class="err">口令不对（' + res.status + '），检查口令后重试</span>';
+    } else if (res.status === 404) {
+      $('upInfo').innerHTML = '<span class="err">地址不对（404）：填服务器根地址，例如 https://rec.example.com</span>';
+    } else {
+      $('upInfo').innerHTML = '<span class="err">服务器返回 ' + res.status + '</span>';
+    }
+  } catch (e) {
+    $('upInfo').innerHTML = '<span class="err">连不上：' + escapeHtml(msgOf(e)) + '（检查地址 / 证书 / 防火墙）</span>';
+  }
+  pumpUploads();
+}
+
+async function uploadAllLocal() {
+  if (!uploadEnabled()) {
+    $('upInfo').innerHTML = '<span class="warn">先填服务器地址并保存，再补传。</span>';
+    return;
+  }
+  let n = 0;
+  for (const take of state.takes.values()) {
+    if (take.key === 'noise') continue;
+    const row = state.uploads.get(take.key);
+    if (row && (row.state === 'done' || row.state === 'duplicate')) continue;
+    await enqueueUpload(take);
+    n++;
+  }
+  $('upInfo').innerHTML = n ? `已把 ${n} 段加入上传队列` : '没有需要补传的录音';
+}
+
+function paintUpload() {
+  const on = uploadEnabled();
+  const badge = $('uploadBadge');
+  badge.textContent = on ? '已启用' : '未启用';
+  badge.className = 'badge' + (on ? ' busy' : '');
+
+  const rows = [...state.uploads.values()];
+  const done = rows.filter((r) => r.state === 'done').length;
+  const dup = rows.filter((r) => r.state === 'duplicate').length;
+  const failed = rows.filter((r) => r.state === 'failed').length;
+  const waiting = rows.length - done - dup - failed;
+
+  if (!on) {
+    $('upInfo').innerHTML = '没填服务器地址：录音只存本机，行为和之前完全一样。';
+    $('upQueue').hidden = true;
+  } else if ($('upInfo').textContent === '') {
+    $('upInfo').innerHTML = '已开启自动上传，录完立即发送。';
+  }
+  if (on && rows.length) {
+    $('upQueue').hidden = false;
+    $('upQueue').innerHTML =
+      `队列：已上传 ${done}${waiting ? ` · 排队 ${waiting}` : ''}` +
+      `${failed ? ` · <span class="warn">失败 ${failed}</span>` : ''}` +
+      `${dup ? ` · <span class="warn">服务器已有 ${dup}</span>` : ''}`;
+  } else {
+    $('upQueue').hidden = true;
+  }
+
+  const list = $('upList');
+  list.innerHTML = '';
+  if (!on || !rows.length) {
+    list.hidden = true;
+    return;
+  }
+  list.hidden = false;
+  rows.sort((a, b) => (a.key < b.key ? -1 : 1));
+  for (const r of rows) {
+    const div = document.createElement('div');
+    div.className = 'up-row';
+    const cls = r.state === 'done' ? 'done' : r.state === 'failed' ? 'skip' : r.state === 'duplicate' ? 'skip' : 'none';
+    div.innerHTML =
+      `<span class="sid">${escapeHtml(r.id)}</span>` +
+      `<span class="txt">${escapeHtml(modeInfo(r.mode).label)} · <span class="${cls}">${UPLOAD_TEXT[r.state] || r.state}</span>` +
+      `${r.error ? ' · ' + escapeHtml(r.error) : ''}</span>`;
+    if (r.state !== 'done' && r.state !== 'uploading') {
+      const btn = document.createElement('button');
+      btn.className = 'mini';
+      btn.textContent = r.state === 'duplicate' ? '覆盖' : '重试';
+      btn.onclick = () => retryUpload(r.key, r.state === 'duplicate');
+      div.appendChild(btn);
+    } else {
+      const span = document.createElement('span');
+      div.appendChild(span);
+    }
+    list.appendChild(div);
+  }
+}
+
 /* ---------- 存储与清理 ---------- */
 
 async function updateStorageInfo() {
@@ -974,14 +1267,17 @@ async function updateStorageInfo() {
 }
 
 async function clearAll() {
-  if (!confirm('清空本机所有录音（含 noise.wav）？导出过 ZIP 的话才建议清。')) return;
+  if (!confirm('清空本机所有录音（含 noise.wav 和上传队列）？导出过 ZIP 的话才建议清。')) return;
   await store.clearTakes();
+  await store.clearUploads();
   await store.setKV('noise', null);
   await store.setKV('skipped', []);
   state.takes.clear();
   state.skipped.clear();
+  state.uploads.clear();
   state.noise = null;
   paintAll();
+  paintUpload();
   setStatus('<span class="ok">已清空本机录音。</span>');
   updateStorageInfo();
 }

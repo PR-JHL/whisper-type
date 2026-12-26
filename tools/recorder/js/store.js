@@ -2,7 +2,7 @@
 // 隐私模式等导致 IndexedDB 打不开时，退回内存态（ephemeral=true），并在界面上提示「录完即导」。
 
 const DB_NAME = 'whispertype-recorder';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // v2：新增 uploads（上传队列）
 
 function wrap(request) {
   return new Promise((resolve, reject) => {
@@ -22,6 +22,7 @@ function openDb() {
       const db = req.result;
       if (!db.objectStoreNames.contains('takes')) db.createObjectStore('takes', { keyPath: 'key' });
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'k' });
+      if (!db.objectStoreNames.contains('uploads')) db.createObjectStore('uploads', { keyPath: 'key' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
@@ -41,6 +42,7 @@ export async function openStore() {
   if (ephemeral) {
     const takes = new Map();
     const kv = new Map();
+    const uploads = new Map();
     return {
       ephemeral,
       async getTake(key) {
@@ -63,6 +65,18 @@ export async function openStore() {
       },
       async clearTakes() {
         takes.clear();
+      },
+      async putUpload(row) {
+        uploads.set(row.key, row);
+      },
+      async allUploads() {
+        return [...uploads.values()];
+      },
+      async delUpload(key) {
+        uploads.delete(key);
+      },
+      async clearUploads() {
+        uploads.clear();
       },
       async estimate() {
         return { usage: 0, quota: 0 };
@@ -100,6 +114,18 @@ export async function openStore() {
     },
     async clearTakes() {
       await wrap(store('takes', 'readwrite').clear());
+    },
+    async putUpload(row) {
+      await wrap(store('uploads', 'readwrite').put(row));
+    },
+    async allUploads() {
+      return await wrap(store('uploads').getAll());
+    },
+    async delUpload(key) {
+      await wrap(store('uploads', 'readwrite').delete(key));
+    },
+    async clearUploads() {
+      await wrap(store('uploads', 'readwrite').clear());
     },
     async estimate() {
       if (!navigator.storage || !navigator.storage.estimate) return { usage: 0, quota: 0 };

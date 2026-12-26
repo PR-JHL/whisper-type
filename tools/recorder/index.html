@@ -92,6 +92,30 @@
     <div class="status" id="noiseStatus">未录 noise.wav（评测时用来估噪声底，可选）</div>
   </section>
 
+  <section class="card" id="uploadCard">
+    <div class="card-head"><h2>上传（可选）</h2><span class="badge" id="uploadBadge">未启用</span></div>
+    <p class="note">
+      填服务器地址和口令后，<strong>每录完一句自动上传</strong>；失败会留在本机队列里可重试。
+      不填就是纯本地，行为和之前完全一样。
+    </p>
+    <label class="field">
+      <span>服务器</span>
+      <input id="upBase" placeholder="https://rec.example.com" spellcheck="false" autocapitalize="off" autocomplete="off">
+    </label>
+    <label class="field">
+      <span>口令</span>
+      <input id="upToken" type="password" placeholder="部署时生成的 RECORDER_TOKEN" autocomplete="off">
+    </label>
+    <div class="row three">
+      <button id="upSave">保存并测试</button>
+      <button id="upRetry">重试队列</button>
+      <button id="upAll">补传已有</button>
+    </div>
+    <div class="status" id="upInfo"></div>
+    <div class="note" id="upQueue" hidden></div>
+    <div class="up-list" id="upList" hidden></div>
+  </section>
+
   <section class="card">
     <div class="card-head"><h2>句子清单</h2></div>
     <p class="note">

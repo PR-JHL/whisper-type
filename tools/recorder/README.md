@@ -201,7 +201,49 @@ python tools/compare_modes.py        # 把两种模式的报告汇总成一张�
 > 注意仓库里**没有** `docs/真机气声采集规范.md` 和 `tools/eval_protocol.py` 这两个文件，
 > 所以这里按上述三个现有实现的约定来做。
 
-## 4. iOS / 安卓的坑
+## 5. 可选上传（服务器）
+
+默认纯本地。想「录完自动进服务器」，在页面「上传（可选）」里填：
+
+1. **服务器地址**：`https://rec.example.com`（也可以填完整的 `https://rec.example.com/api/upload`）；
+2. **口令**：部署时生成的 `RECORDER_TOKEN`。
+
+点「保存并测试」→ 显示「连接正常，口令校验通过」即通。之后：
+
+- 每录完一句**自动 POST**，卡片状态行和「上传」队列里逐条显示 `排队中 / 上传中 / 已上传 / 失败 · 原因`；
+- 失败的留在本机 IndexedDB 队列，点**重试** / **重试队列**重发；口令错会停止自动重试并提示，改完再点重试；
+- 换地址/口令后想补传以前的，点**补传已有**；
+- 服务器已有同一个 `mode+id` 时不覆盖：队列显示「服务器已有」，要覆盖得点**覆盖**
+  （服务器把旧文件挪到 `_superseded/` 并留 `replaced` 记录）；
+- 地址清空 → 回到纯本地，行为和之前完全一致（不产生任何 `/api` 请求）。
+
+服务端是**只用 Python 标准库**的小服务（`server/upload_server.py`），Nginx 同源托管页面并反代
+`/api/`，systemd 常驻；部署脚本、Nginx 配置、证书步骤见
+[deploy/DEPLOY.md](deploy/DEPLOY.md)（Ubuntu 22.04 / 24.04 + 阿里云）。
+
+```bash
+# 本地联调：一个进程同时托管页面和 /api，等价于 Nginx 同源
+python3 server/upload_server.py --data-dir ./bench-real --static-dir . --port 8787 --token 本地测试口令1234
+# 打开 http://127.0.0.1:8787/ ，服务器填 http://127.0.0.1:8787
+```
+
+> 页面与接口**不同源**（页面在 Cloudflare Pages、接口在阿里云）时，浏览器会先发 CORS 预检，
+> 服务端要加 `--allow-origin https://你的页面域名`，否则页面显示「连不上服务器」。推荐同源部署。
+
+落盘与接口：
+
+```
+<data-dir>/whisper/<id>.wav     气声
+<data-dir>/normal/<id>.wav      标准音
+<data-dir>/_superseded/…        被显式覆盖的旧文件
+<data-dir>/manifest.csv         received_at,mode,id,category,ref,file,bytes,sha256,duration_s,rms_dbfs,status,remote
+```
+
+`status` ∈ `stored` / `replaced` / `duplicate`（被拒的也记一行）。接口只接受 `POST /api/upload`
+（`GET /api/health` 只做存活探测），默认 8 MiB / 60 s 上限，`Content-Type: audio/wav` 且必须是
+16 kHz 单声道 16 bit。
+
+## 6. iOS / 安卓的坑
 
 | 现象 | 说明 / 处理 |
 |---|---|
@@ -211,27 +253,37 @@ python tools/compare_modes.py        # 把两种模式的报告汇总成一张�
 | 手机省电模式下页面被冻结 | 录音期间保持屏幕常亮、不要切 App |
 | 安卓 Chrome 电平很低 | 检查是否用了蓝牙耳机（HFP 模式会强降噪），改成手机自带麦克风 |
 | 页头提示「不是安全上下文」 | 你用的是局域网 http，换 HTTPS，见 1.3 |
+| 上传一直「连不上」但浏览器能打开页面 | 页面与接口不同源且服务端没开 `--allow-origin`；或证书不被信任 |
 
-## 5. 隐私
+## 7. 隐私
 
-- 音频只在浏览器内存和 IndexedDB 里，页面**没有任何 fetch/XHR 上传**；
+- 不填服务器：音频只在浏览器内存和 IndexedDB 里，页面**没有任何上传请求**；
+- 填了服务器：只有录音 WAV 会 POST 到你自己的接口，不经过第三方；
+- 口令存在该站点的 IndexedDB（浏览器本地），换设备要重填；
 - 导出完全在本地打包（`CompressionStream` 不可用时退回不压缩的 ZIP）；
 - 导出的录音不要提交到仓库（`.gitignore` 里 `bench*` 已覆盖 `bench-real/`）。
 
-## 6. 验证情况
+## 8. 验证情况
 
 容器（Linux + 无真实麦克风）里做到：
 
 - 纯逻辑单测：WAV 头/字节、48k→16k 与 44.1k→16k 重采样（频率、幅度、抗混叠 >30 dB）、
   电平阈值判定、CRC32、CSV 转义、ZIP 结构与 CRC（用 Python `wave` / `zipfile` 独立校验）；
+- 服务端单测 `tests/test_recorder_upload.py`（14 项）：口令鉴权、只接受 POST、Content-Type / WAV 参数校验、
+  大小上限、重复 id 不覆盖、显式 overwrite 走 `_superseded/`、manifest 追加；
 - 无头 Chrome + 假麦克风（`--use-fake-device-for-media-stream`）端到端：录音 → 停止 → 16k WAV →
   写入 IndexedDB → 刷新续录 → 导出 ZIP → 解压校验（16000 Hz / 1 ch / 16 bit）；
+- 上传通道端到端：不填服务器时零 `/api` 请求、口令错提示并留队列、重试成功、409 不覆盖、
+  「覆盖」走 `_superseded/`、服务器重启后重试成功、导出仍可用；
 - 页面无 JS 异常，360 px 与 1280 px 宽度无横向溢出，列表 50 行、进度、跳过、自定义文本、环境噪声均可用。
 
-**只能真机验证**（容器里没有真实声学环境）：
+**没验证 / 只能在现场验证**：
 
-1. 真实气声在 iOS Safari / Android Chrome 上是否被系统二次处理（看状态栏的 `AGC/降噪/回声消除` 是否仍为「关」）；
-2. iPhone 6s 之类老设备的录制延迟与 AudioWorklet 是否稳定（不支持时自动退回 ScriptProcessor）；
-3. 真实电量/省电模式、锁屏、来电打断时的行为；
-4. iOS「保存到文件」、安卓下载目录的实际落盘位置；
-5. 真实录音的 CER（这需要 Windows 侧模型，属于 `tools/benchmark.py` 的验证范围）。
+1. 真实阿里云 ECS 上跑 `deploy.sh`、certbot 申请证书、安全组放行（容器无公网/DNS，只做了 `bash -n`
+   语法检查 + 本地同源联调）；
+2. 真正的 Nginx 反代链路（容器里用 Python 同源托管等价验证，不是真 Nginx）；
+3. 真实气声在 iOS Safari / Android Chrome 上是否被系统二次处理（看状态栏的 `AGC/降噪/回声消除` 是否仍为「关」）；
+4. iPhone 6s 之类老设备的录制延迟与 AudioWorklet 是否稳定（不支持时自动退回 ScriptProcessor）；
+5. 真实电量/省电模式、锁屏、来电打断时的行为；
+6. iOS「保存到文件」、安卓下载目录的实际落盘位置；
+7. 真实录音的 CER（需要 Windows 侧模型，属于 `tools/benchmark.py` 的验证范围）。

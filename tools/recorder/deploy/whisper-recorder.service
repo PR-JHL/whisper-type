@@ -1,0 +1,30 @@
+[Unit]
+Description=whisper-type 录音上传服务（气声采集页 /api）
+Documentation=file:///opt/whisper-recorder/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=recorder
+Group=recorder
+WorkingDirectory=/opt/whisper-recorder
+StateDirectory=whisper-recorder
+LogsDirectory=whisper-recorder
+EnvironmentFile=-/etc/whisper-recorder.env
+ExecStart=/usr/bin/python3 /opt/whisper-recorder/server/upload_server.py --host 127.0.0.1 --port 8787 --data-dir /var/lib/whisper-recorder/bench-real --token-file /etc/whisper-recorder.token --max-bytes 8388608 --max-duration 60 --behind-proxy --log-file /var/log/whisper-recorder/upload.log
+Restart=on-failure
+RestartSec=3
+
+# 只读系统 + 私有 /tmp；录音目录由 StateDirectory 自动放行
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
