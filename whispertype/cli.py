@@ -12,7 +12,7 @@ from . import audio, vad
 from .asr import ASR, make_asr
 from .config import CONFIG_PATH, Config
 from .metrics import report
-from .textproc import clean
+from .textproc import apply_text_fix, clean
 
 
 def _cfg(args) -> Config:
@@ -29,6 +29,8 @@ def _cfg(args) -> Config:
         "compute_type": getattr(args, "compute_type", None),
         "mode": "toggle" if getattr(args, "toggle", False) else None,
         "vad_mode": getattr(args, "vad_mode", None),
+        "text_fix": getattr(args, "text_fix", None),
+        "lexicon_path": getattr(args, "lexicon_path", None),
         "denoise": getattr(args, "denoise", None),
         "denoise_wet": getattr(args, "denoise_wet", None),
         "inject": False if getattr(args, "no_inject", False) else None,
@@ -67,6 +69,7 @@ _DIRECT_DEPS = (
     ("websocket", "websocket-client", "tools/ 合成气声"),
     ("requests", "requests", "tools/"),
     ("yaml", "PyYAML", "tools/ 读凭据"),
+    ("pypinyin", "pypinyin", "个人词表同音纠错"),
     ("matplotlib", "matplotlib", "tools/ 出图"),
     ("pytest", "pytest", "单元测试"),
 )
@@ -106,12 +109,17 @@ def cmd_doctor(args) -> None:
           f"mode={cfg.mode} vad={cfg.vad_mode} denoise={cfg.denoise}"
           f"@{cfg.denoise_wet:.2f}")
 
-    from . import enhance
+    from . import enhance, lexicon
 
     for backend in ("gtcrn", "dpdfnet"):
         p = enhance.model_path(backend)
         state = f"已下载 {p.stat().st_size/1e6:.1f}MB" if p.exists() else "未下载（启用时自动下）"
         print(f"前端降噪    {backend:<8}{state}  {enhance.MODEL_LICENSES[backend]}")
+
+    lp = cfg.lexicon_path or lexicon.default_path()
+    lex = lexicon.Lexicon.load(lp)
+    print(f"个人词库    {lp}：{len(lex)} 条（text_fix={cfg.text_fix}）"
+          if len(lex) else f"个人词库    {lp}：无（text_fix={cfg.text_fix}，同音纠错不生效）")
 
     try:
         default = audio.default_input_index()
@@ -308,7 +316,7 @@ def cmd_transcribe(args) -> None:
 
     asr = make_asr(cfg)
     res = asr.transcribe(x)
-    text = clean(res.text)
+    text = apply_text_fix(clean(res.text), cfg)
     print(f"\n识别：{text or '（空）'}")
     print(f"音频 {res.duration:.2f}s · 识别 {res.elapsed:.2f}s · RTF {res.rtf:.2f} · 语言 {res.language}")
     if args.ref:
@@ -389,6 +397,8 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("--vad-mode", choices=["none", "energy", "adaptive", "silero"])
     t.add_argument("--denoise", choices=["off", "gtcrn", "dpdfnet"])
     t.add_argument("--denoise-wet", type=float, help="干湿比 0~1，默认 0.5")
+    t.add_argument("--text-fix", choices=["off", "exact", "fuzzy"])
+    t.add_argument("--lexicon-path")
     t.add_argument("--ref", help="参考文本，用来算 CER")
     t.set_defaults(func=cmd_transcribe, no_inject=True)
 
@@ -412,6 +422,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--denoise", choices=["off", "gtcrn", "dpdfnet"],
                    help="前端降噪（默认 off；如开启建议 --denoise-wet 0.5）")
     r.add_argument("--denoise-wet", type=float, help="干湿比 0~1，默认 0.5")
+    r.add_argument("--text-fix", choices=["off", "exact", "fuzzy"],
+                   help="文本侧同音纠错（默认 exact；fuzzy 含近音，易误伤）")
+    r.add_argument("--lexicon-path", help="个人词库路径（默认 ~/.whispertype/lexicon.json）")
     r.add_argument("--toggle", action="store_true", help="按一下开始/再按结束")
     r.add_argument("--no-inject", action="store_true", help="只识别不输入")
     r.add_argument("--no-hud", action="store_true", help="不开小窗口，只在控制台输出")

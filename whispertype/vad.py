@@ -77,6 +77,18 @@ def speech_ratio(x: np.ndarray, sr: int, margin_db: float = 10.0) -> float:
     return float(np.mean(db > floor + margin_db))
 
 
+def estimate_snr_db(x: np.ndarray, sr: int) -> float:
+    """粗估信噪比：95 分位帧电平 − 20 分位（噪声底）帧电平，单位 dB。
+
+    只用来判断「是不是噪声环境」（比如决定 LLM 后处理要不要收紧），
+    不是严格的 SNR 估计；空音频返回 0。
+    """
+    if len(x) == 0:
+        return 0.0
+    db = to_db(frame_rms(x, sr))
+    return float(np.percentile(db, 95) - np.percentile(db, 20))
+
+
 def trim_adaptive(
     x: np.ndarray,
     sr: int,

@@ -170,11 +170,22 @@ python -m whispertype config set vad_mode adaptive   # none/energy/adaptive/sile
 `none`（完全不裁，CER 最低但长静音也会送进模型）、`energy`（旧的固定 10 dB，中等信噪比会半裁）、
 `silero`（Silero VAD，首次会下载 0.6 MB 模型）。A/B 数据见 `baseline/s2_report.md`。
 
-`denoise` 是前端降噪（`off` 默认 / `gtcrn` / `dpdfnet`），配 `denoise_wet`（0~1，默认 0.5）做干湿混合：
-`y=(1-wet)*干声 + wet*降噪`。默认关：S2-2 A/B 显示全湿会连气声摩擦音一起吃掉（0 dB 正常朗读 CER 从
+`denoise` 是前端降噪（`off` 默认 / `gtcrn` / `dpdfnet`），配 `denoise_wet`（0~1，默认 0.5）做干湿混合：`y=(1-wet)*干声 + wet*降噪`。默认关：S2-2 A/B 显示全湿会连气声摩擦音一起吃掉（0 dB 正常朗读 CER 从
 2.0% 涨到 20.8%），半湿基本持平；只在 babble 类噪声 −5 dB 有明显收益。要用就
 `python -m whispertype config set denoise gtcrn` 与 `denoise_wet 0.5`，回退直接设回 `off`。
 数据见 `baseline/s2b_report.md`。
+
+`text_fix` 是文本侧的个人词表同音纠错（S3）：`exact`（默认，只改精确同音，
+如 `王方→王芳`）、`fuzzy`（含 n/l、zh/z、an/ang 这类近音，`你那→李娜`，
+但误伤风险更高）、`off` 关闭。词库默认读 `~/.whispertype/lexicon.json`：
+
+```json
+{"terms": [{"word": "王芳"}, {"word": "望京", "aliases": ["王京"]}]}
+```
+
+也可以用 `lexicon_path` 指到别处（TXT 每行一个词也认）。词库为空时零成本、不改任何字。
+纠错只做等长替换、不增删字符；同音都救不了的整词丢失要靠声学侧热词，见 `baseline/s3_report.md`。
+LLM 后处理仍默认关闭（`llm_enabled=false`），且加了护栏：只允许同音替换，低信噪比下更严。
 
 ## 7. 常见问题
 

@@ -9,6 +9,7 @@ numpy>=1.24
 scipy>=1.10
 sounddevice>=0.4.6
 pyperclip>=1.8.2
+pypinyin==0.55.0            # 个人词表同音纠错（纯 Python、离线、MIT）
 # 全局热键与 Windows 音量控制只在 Windows 上可用；加 marker 让 Linux/CI 也能干净安装
 pynput>=1.7.6; sys_platform == "win32"
 pycaw>=20240210; sys_platform == "win32"

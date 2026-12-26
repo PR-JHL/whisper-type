@@ -52,7 +52,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from whispertype import audio, vad  # noqa: E402
 from whispertype.asr import make_asr  # noqa: E402
 from whispertype.config import Config  # noqa: E402
-from whispertype.metrics import NORMALIZE_VERSION, normalize, report  # noqa: E402
+from whispertype.metrics import NORMALIZE_VERSION, NORMALIZE_VERSIONS, normalize, report  # noqa: E402
 from whispertype.textproc import clean  # noqa: E402
 
 PROTOCOL = "phase0-v1"
@@ -60,6 +60,20 @@ VAD_MODES = ("none", "energy", "adaptive", "silero")
 REFERENCE_MODE = "none"
 CER_RANGE_GATE_PT = 0.3
 DEFAULT_OUT = ROOT / "baseline" / "results_phase0"
+
+# 识别结果缓存：(组合标签, 句子 id) -> (texts, latencies)
+# 文本侧修正变体共用同一份识别结果，避免重复跑 ASR。
+_HYP_CACHE: dict[tuple, tuple[list[str], list[float]]] = {}
+
+
+def apply_text_fix(text: str, fix: dict | None, lex) -> tuple[str, float]:  # noqa: ANN001
+    """文本侧修正（S3）。fix=None / mode=off 时恒等，返回 (文本, 毫秒)。"""
+    if not fix or fix["mode"] == "off" or lex is None:
+        return text, 0.0
+    t0 = time.thread_time()
+    out, _ = lex.correct(text, min_score=fix["min_score"],
+                         allow_fuzzy=fix["allow_fuzzy"])
+    return out, (time.thread_time() - t0) * 1000.0
 
 
 # ---------------------------------------------------------------- 工具
@@ -145,13 +159,18 @@ def file_fingerprint(path: Path | None) -> dict:
 # ---------------------------------------------------------------- 数据加载
 
 
-def load_refs_tsv() -> dict[str, str]:
-    refs = {}
+def load_meta_tsv() -> dict[str, tuple[str | None, str]]:
+    """data/bench_zh.tsv：id -> (分类, 参考文本)。"""
+    out = {}
     for line in (ROOT / "data" / "bench_zh.tsv").read_text(encoding="utf-8").splitlines():
         if line.strip():
-            sid, _cat, text = line.split("\t", 2)
-            refs[sid] = text
-    return refs
+            sid, cat, text = line.split("\t", 2)
+            out[sid] = (cat, text)
+    return out
+
+
+def load_refs_tsv() -> dict[str, str]:
+    return {k: v[1] for k, v in load_meta_tsv().items()}
 
 
 def items_from_manifest(path: Path, limit: int) -> list[dict]:
@@ -187,7 +206,7 @@ def items_from_dirs(specs: list[str], limit: int) -> list[dict]:
     """label=dir 形式：ref 从 data/bench_zh.tsv 取，label 里的 snr+N 当作 SNR 档。"""
     import re
 
-    refs = load_refs_tsv()
+    refs = load_meta_tsv()
     items = []
     for spec in specs:
         if "=" not in spec:
@@ -199,13 +218,13 @@ def items_from_dirs(specs: list[str], limit: int) -> list[dict]:
         m = re.search(r"snr([+-]?\d+)", label)
         snr_db = int(m.group(1)) if m else None
         source = re.sub(r"[-_]?snr[+-]?\d+", "", label) or label
-        for sid, ref in refs.items():
+        for sid, (cat, ref) in refs.items():
             wav = d / f"{sid}.wav"
             if wav.exists():
                 items.append({
                     "id": sid, "ref": ref, "wav_path": str(wav),
                     "source": source, "noise": None, "noise_split": "legacy",
-                    "snr_db": snr_db, "seed": None, "category": None, "silence": False,
+                    "snr_db": snr_db, "seed": None, "category": cat, "silence": False,
                 })
     if limit:
         keep: list[str] = []
@@ -258,7 +277,15 @@ def frozen_config(args) -> Config:
 
 
 def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
-             denoiser=None, label: str | None = None) -> list[dict]:  # noqa: ANN001
+             denoiser=None, label: str | None = None,  # noqa: ANN001
+             fix: dict | None = None, lex=None,
+             recog_key: str | None = None) -> list[dict]:
+    """跑一遍（VAD 策略 × 前端 × 文本修正）。
+
+    fix：文本侧修正 {label, mode, min_score, allow_fuzzy}；lex 是 lexicon.Lexicon。
+    recog_key：同一份识别结果在多个文本修正变体间复用，避免重复跑 ASR
+    （ASR 确定性已由 determinism 复测覆盖）。
+    """
     label = label or mode
     results = []
     for n, item in enumerate(items, 1):
@@ -281,16 +308,29 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
         # 产品侧的「没听到说话」门控（与 VAD 策略无关）：原始音频有语音且裁剪后不太短
         gate_pass = bool(speech and prep_seconds >= 0.2)
 
-        cers, latencies, texts = [], [], []
-        for _ in range(max(1, repeat)):
-            res = asr.transcribe(x)
-            text = clean(res.text)
-            texts.append(text)
-            cers.append(report(item["ref"], text)["cer"])
-            latencies.append(res.elapsed * 1000.0)
+        # 缓存键必须带 wav 路径：不同源目录的句子 id 会重名
+        cache_key = (recog_key or mode, item["wav_path"])
+        if cache_key in _HYP_CACHE:
+            texts, latencies = _HYP_CACHE[cache_key]
+        else:
+            texts, latencies = [], []
+            for _ in range(max(1, repeat)):
+                res = asr.transcribe(x)
+                texts.append(clean(res.text))
+                latencies.append(res.elapsed * 1000.0)
+            _HYP_CACHE[cache_key] = (texts, latencies)
 
-        hyp = texts[0]
+        cers, cers_v2, fix_ms, fixed_texts = [], [], 0.0, []
+        for raw in texts:
+            txt, ms = apply_text_fix(raw, fix, lex)
+            fixed_texts.append(txt)
+            fix_ms += ms
+            cers.append(report(item["ref"], txt)["cer"])
+            cers_v2.append(report(item["ref"], txt, NORMALIZE_VERSION)["cer"])
+
+        hyp = fixed_texts[0]
         rep = report(item["ref"], hyp)
+        rep_v2 = report(item["ref"], hyp, NORMALIZE_VERSION)
         ref_norm = normalize(item["ref"])
         hyp_norm = normalize(hyp)
         is_silence = bool(item.get("silence"))
@@ -298,8 +338,10 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
         results.append({
             "id": item["id"],
             "category": item.get("category"),
+            "word": item.get("word"),
             "ref": item["ref"],
             "hyp": hyp,
+            "raw_hyp": texts[0],
             "source": item.get("source"),
             "noise": item.get("noise"),
             "noise_split": item.get("noise_split"),
@@ -319,9 +361,12 @@ def evaluate(asr, items: list[dict], cfg: Config, repeat: int, mode: str,
             "deletions": rep["deletions"],
             "insertions": rep["insertions"],
             "cer": rep["cer"],
+            "cer_v2": rep_v2["cer"],
+            "edits_v2": rep_v2["edits"],
             "cer_repeats": cers,
             "cer_range_pt": round((max(cers) - min(cers)) * 100.0, 4),
             "latency_ms": [round(v, 2) for v in latencies],
+            "fix_ms": round(fix_ms / max(1, len(texts)), 3),
             "front_cpu_ms": round(front_cpu_ms, 2),
             "front_wall_ms": round(front_wall_ms, 2),
             "excluded": excluded,
@@ -345,15 +390,19 @@ def summarize(rows: list[dict]) -> dict:
     dur = sum(r["prepared_seconds"] for r in used)
     front_cpu = [r.get("front_cpu_ms", 0.0) for r in used]
     front_wall = [r.get("front_wall_ms", 0.0) for r in used]
+    fixes = [r.get("fix_ms", 0.0) for r in used]
     front_cpu_s = sum(front_cpu) / 1000.0
     # ASR 单次耗时（repeat 会对同一 WAV 跑多次，这里取每条均值避免被 repeat 放大）
     asr_single_s = sum(float(np.mean(r["latency_ms"])) for r in used) / 1000.0
+    edits_v2 = sum(r.get("edits_v2", 0) for r in used)
     return {
         "items": len(used),
         "excluded": len(rows) - len(used),
         "ref_chars": ref_chars,
         "edits": edits,
         "cer": edits / ref_chars if ref_chars else 0.0,
+        "edits_v2": edits_v2,
+        "cer_v2": edits_v2 / ref_chars if ref_chars else 0.0,
         "mean_cer": float(np.mean([r["cer"] for r in used])) if used else 0.0,
         "substitutions": subs,
         "deletions": dels,
@@ -376,6 +425,10 @@ def summarize(rows: list[dict]) -> dict:
         "front_cpu_rtf": front_cpu_s / dur if dur else 0.0,
         "front_cpu_vs_asr": front_cpu_s / asr_single_s if asr_single_s else 0.0,
         "front_total_p95_ms": pct(lats, 95) + pct(front_wall, 95),
+        # 文本侧修正开销（S3）：每句毫秒的 P95 与串到 P95 上的总增量
+        "fix_ms_p50": pct(fixes, 50),
+        "fix_ms_p95": pct(fixes, 95),
+        "text_total_p95_ms": pct(lats, 95) + pct(fixes, 95),
     }
 
 
@@ -397,6 +450,49 @@ def build_groups(rows: list[dict]) -> list[dict]:
         })
         groups.append(s)
     return groups
+
+
+def build_categories(rows: list[dict]) -> list[dict]:
+    """按语料分类（日常/DSH/人名地名/数字标点…）汇总，S3 看「术语短板」。"""
+    buckets: dict[str, list[dict]] = {}
+    for r in rows:
+        buckets.setdefault(str(r.get("category") or "未分类"), []).append(r)
+    out = []
+    for name in sorted(buckets):
+        s = summarize(buckets[name])
+        s["label"] = name
+        out.append(s)
+    return out
+
+
+def vocab_recall(rows: list[dict], words: list[str]) -> dict:
+    """词表召回：参考里出现过的词，识别结果里是否也出现（v2 口径）。"""
+    used = [r for r in rows if not r["excluded"]]
+    per_word, hit, total = [], 0, 0
+    for w in words:
+        wn = normalize(w, NORMALIZE_VERSION)
+        if not wn:
+            continue
+        seen = ok = 0
+        for r in used:
+            if wn in normalize(r["ref"], NORMALIZE_VERSION):
+                seen += 1
+                if wn in normalize(r["hyp"], NORMALIZE_VERSION):
+                    ok += 1
+        if not seen:
+            continue
+        hit += ok
+        total += seen
+        per_word.append({"word": w, "occurrences": seen, "hit": ok,
+                         "recall": ok / seen})
+    return {
+        "vocab_size": len(per_word),
+        "occurrences": total,
+        "hit": hit,
+        "recall": hit / total if total else 0.0,
+        "missed": [x["word"] for x in per_word if x["hit"] < x["occurrences"]][:20],
+        "words": per_word,
+    }
 
 
 def false_text(rows: list[dict]) -> dict:
@@ -456,15 +552,19 @@ def render_md(payload: dict, max_detail: int) -> str:
         "",
         "## 1. 冻结口径",
         "",
-        f"- 文本归一化：`{payload['protocol']['normalization']}`（{NORMALIZE_VERSION}）",
-        f"- ITN：`{'开' if env['config']['itn'] else '关'}`；数字/单位不做中英映射",
+        f"- 文本归一化：`{payload['protocol']['normalization']}`（主口径 {NORMALIZE_VERSION}；"
+        f"本报告同时给 v1/v2 两列）",
+        f"- ITN：`{'开' if env['config']['itn'] else '关'}`；v2 口径已把中文数字/百分数/摄氏度"
+        "与阿拉伯写法对齐（三点=3点）",
         "- 静音样本：参考为空的样本剔除出汇总并单列；空识别仍按删除计入 CER；"
         "纯噪/数字静音另算「误出字率」",
         f"- 评测参考口径：`{payload['protocol'].get('reference_mode', ref)}`"
         "（不做端点裁剪，CER 不受 VAD 干扰）",
-        "- 产品默认：VAD `adaptive`、前端降噪 `off`，见 §4 与 §6",
+        "- 产品默认：VAD `adaptive`、前端降噪 `off`、文本侧同音纠错 `exact`",
         f"- VAD 参数：{payload['protocol']['vad']}",
         f"- 前端参数：{payload['protocol'].get('frontends_note', '无')}",
+        f"- 文本侧修正：{'、'.join(payload['protocol'].get('text_fixes') or ['off'])}"
+        f"（词库 {payload['protocol'].get('lexicon_terms', 0)} 条）",
         f"- SNR 定义：{payload['protocol']['snr_definition']}",
         f"- 确定性门限：同一 WAV 重复 {payload['protocol'].get('repeat', 3)} 次，"
         f"CER 极差 < {payload['protocol']['determinism_gate_pt']} pt",
@@ -482,18 +582,19 @@ def render_md(payload: dict, max_detail: int) -> str:
         "",
         "## 3. 策略对照汇总",
         "",
-        "| 策略 | 句数 | CER | SUB | DEL | INS | P50 ms | P95 ms | 裁剪 | 空识别 | 纯噪误出字 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| 策略 | 句数 | CER(v1) | CER(v2) | SUB | DEL | INS | P50 ms | P95 ms | 文本 ms | 裁剪 | 空识别 | 纯噪误出字 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for m in names:
         s = modes[m]["summary"]
         f = modes[m].get("false_text") or {"clips": 0, "fired": 0}
         tag = "（参考）" if m == ref else ""
         L.append(
-            f"| `{m}`{tag} | {s['items']} | {s['cer']:.2%} | {s['sub_rate']:.2%} | "
-            f"{s['del_rate']:.2%} | {s['ins_rate']:.2%} | {s['latency_p50_ms']:.0f} | "
-            f"{s['latency_p95_ms']:.0f} | {s['trim_ratio']:.0%} | {s['empty_hyp']} | "
-            f"{f['fired']}/{f['clips']} |"
+            f"| `{m}`{tag} | {s['items']} | {s['cer']:.2%} | {s.get('cer_v2', 0):.2%} | "
+            f"{s['sub_rate']:.2%} | {s['del_rate']:.2%} | {s['ins_rate']:.2%} | "
+            f"{s['latency_p50_ms']:.0f} | {s['latency_p95_ms']:.0f} | "
+            f"{s.get('fix_ms_p95', 0):.1f} | "
+            f"{s['trim_ratio']:.0%} | {s['empty_hyp']} | {f['fired']}/{f['clips']} |"
         )
     t1 = payload.get("t1") or {}
     if t1:
@@ -590,6 +691,35 @@ def render_md(payload: dict, max_detail: int) -> str:
     for r in worst:
         L.append(f"| {r['id']} | {group_label(r)} | {r['ref']} | {r['hyp'] or '（空）'} | "
                  f"{r['cer']:.1%} |")
+
+    # S3：分类 CER（人名地名/术语短板）与词表召回
+    cats = modes[ref].get("categories")
+    if cats:
+        labels = [c["label"] for c in cats]
+        L += ["", "## 11. 分类 CER（S3 术语短板，v1 / v2 两口径）", "",
+              "| 分类 | 句数 | " + " | ".join(f"`{m}`" for m in names) + " |",
+              "|---" * (len(names) + 2) + "|"]
+        for lb in labels:
+            cells = []
+            for m in names:
+                c = next((x for x in (modes[m].get("categories") or [])
+                          if x["label"] == lb), None)
+                cells.append(f"{c['cer']:.1%} / {c.get('cer_v2', 0):.1%}" if c else "-")
+            n = next((c["items"] for c in cats if c["label"] == lb), 0)
+            L.append(f"| {lb} | {n} | " + " | ".join(cells) + " |")
+
+    if any(modes[m].get("vocab") for m in names):
+        L += ["", "## 12. 词表召回（S3，v2 口径；参考里出现过的词，识别是否也出现）", "",
+              "| 策略 | 词表 | 出现次数 | 命中 | 召回 | 未命中词（前 20） |",
+              "|---|---|---|---|---|---|"]
+        for m in names:
+            v = modes[m].get("vocab")
+            if not v:
+                continue
+            miss = "、".join(v["missed"][:20]) or "—"
+            L.append(f"| `{m}` | {v['vocab_size']} | {v['occurrences']} | {v['hit']} | "
+                     f"{v['recall']:.1%} | {miss} |")
+
     L.append("")
     return "\n".join(L)
 
@@ -604,6 +734,42 @@ def derive_t1(modes: dict) -> dict:
 
 
 # ---------------------------------------------------------------- 主流程
+
+
+def parse_text_fixes(spec: str) -> list[dict]:
+    """off / lexicon（精确同音）/ lexicon_fuzzy（含近音）-> 修正配置列表。"""
+    table = {
+        "off": {"label": "off", "mode": "off", "min_score": 1.01, "allow_fuzzy": False},
+        "lexicon": {"label": "lexicon", "mode": "exact", "min_score": 1.01,
+                    "allow_fuzzy": False},
+        "lexicon_fuzzy": {"label": "lexicon_fuzzy", "mode": "fuzzy", "min_score": 0.5,
+                          "allow_fuzzy": True},
+    }
+    out = []
+    for raw in (spec or "off").split(","):
+        key = raw.strip().lower()
+        if not key:
+            continue
+        if key not in table:
+            raise SystemExit(f"未知 --text-fixes：{key}（可选 {', '.join(table)}）")
+        out.append(dict(table[key]))
+    return out or [dict(table["off"])]
+
+
+def load_vocab(path: str | None) -> list[str]:
+    if not path:
+        return []
+    p = Path(path).expanduser()
+    if not p.exists():
+        raise SystemExit(f"--vocab 不存在：{p}")
+    words, seen = [], set()
+    for line in p.read_text(encoding="utf-8").splitlines():
+        w = line.strip().split("\t")[0]
+        if not w or w.startswith("#") or w in seen:
+            continue
+        seen.add(w)
+        words.append(w)
+    return words
 
 
 def main() -> None:
@@ -633,6 +799,11 @@ def main() -> None:
     ap.add_argument("--frontends", default="off",
                     help="逗号分隔前端降噪：off / gtcrn[:wet] / dpdfnet[:wet]，"
                          "如 off,gtcrn:0.5,dpdfnet:0.5（模型缺失会自动下载）")
+    ap.add_argument("--text-fixes", default="off",
+                    help="逗号分隔文本侧修正（S3）：off / lexicon / lexicon_fuzzy，"
+                         "如 off,lexicon（同音纠错）/ lexicon_fuzzy（含近音）")
+    ap.add_argument("--lexicon", help="个人词库路径（json/txt），默认词库为空=不改")
+    ap.add_argument("--vocab", help="词表召回用的词表文件（每行一个词）")
     ap.add_argument("--compute-device", default="cpu")
     ap.add_argument("--compute-type", default="int8")
     ap.add_argument("--repeat", type=int, default=3, help="同一 WAV 重复次数")
@@ -695,10 +866,17 @@ def main() -> None:
 
     cfg = frozen_config(args)
     frontends = [f.strip() for f in args.frontends.split(",") if f.strip()] or ["off"]
-    from whispertype import enhance  # noqa: E402
+    from whispertype import enhance, lexicon  # noqa: E402
+
+    fixes = parse_text_fixes(args.text_fixes)
+    lex = lexicon.Lexicon.load(args.lexicon) if any(f["mode"] != "off" for f in fixes) else None
+    if lex is not None:
+        print(f"[eval] 词库 {args.lexicon or '（空）'}：{len(lex)} 条", flush=True)
+    vocab = load_vocab(args.vocab)
 
     print(f"[eval] {len(items)} 条 · engine={cfg.engine} itn={cfg.itn} "
-          f"vad={modes} frontends={frontends} repeat={args.repeat}", flush=True)
+          f"vad={modes} frontends={frontends} "
+          f"text_fixes={[f['label'] for f in fixes]} repeat={args.repeat}", flush=True)
     asr = make_asr(cfg)
     t0 = time.perf_counter()
     asr.load()
@@ -714,32 +892,38 @@ def main() -> None:
                   f"（{enhance.model_path(den.backend)}）", flush=True)
             den.stats = enhance.Stats()  # 每组重新累计，避免跨组合串账
         for mode in modes:
-            label = mode if den is None else f"{mode}+{den.describe()}"
-            print(f"\n[eval] ===== {label} =====", flush=True)
-            rows = evaluate(asr, items, cfg, args.repeat, mode, denoiser=den, label=label)
-            max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
-            modes_payload[label] = {
-                "vad_mode": mode,
-                "frontend": "off" if den is None else den.describe(),
-                "summary": summarize(rows),
-                "groups": build_groups(rows),
-                "determinism": {
-                    "repeat": args.repeat,
-                    "gate_pt": CER_RANGE_GATE_PT,
-                    "max_cer_range_pt": round(max_range, 4),
-                    "passed": max_range < CER_RANGE_GATE_PT,
-                    "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
-                                   for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT],
-                },
-                "false_text": false_text(rows),
-                "silence": [
-                    {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
-                     "excluded_reason": r["excluded_reason"]
-                     or ("空识别" if r["empty_hyp"] else None)}
-                    for r in rows if r["excluded"] or r["empty_hyp"]
-                ],
-                "items": rows,
-            }
+            base = mode if den is None else f"{mode}+{den.describe()}"
+            for fix in fixes:
+                label = base if fix["mode"] == "off" else f"{base}|{fix['label']}"
+                print(f"\n[eval] ===== {label} =====", flush=True)
+                rows = evaluate(asr, items, cfg, args.repeat, mode, denoiser=den,
+                                label=label, fix=fix, lex=lex, recog_key=base)
+                max_range = max((r["cer_range_pt"] for r in rows), default=0.0)
+                modes_payload[label] = {
+                    "vad_mode": mode,
+                    "frontend": "off" if den is None else den.describe(),
+                    "text_fix": fix["label"],
+                    "summary": summarize(rows),
+                    "groups": build_groups(rows),
+                    "categories": build_categories(rows),
+                    "vocab": vocab_recall(rows, vocab) if vocab else None,
+                    "determinism": {
+                        "repeat": args.repeat,
+                        "gate_pt": CER_RANGE_GATE_PT,
+                        "max_cer_range_pt": round(max_range, 4),
+                        "passed": max_range < CER_RANGE_GATE_PT,
+                        "violations": [{"id": r["id"], "cer_range_pt": r["cer_range_pt"]}
+                                       for r in rows if r["cer_range_pt"] >= CER_RANGE_GATE_PT],
+                    },
+                    "false_text": false_text(rows),
+                    "silence": [
+                        {"id": r["id"], "ref": r["ref"], "hyp": r["hyp"],
+                         "excluded_reason": r["excluded_reason"]
+                         or ("空识别" if r["empty_hyp"] else None)}
+                        for r in rows if r["excluded"] or r["empty_hyp"]
+                    ],
+                    "items": rows,
+                }
 
     rss = peak_rss_mb()
     env = {
@@ -772,6 +956,11 @@ def main() -> None:
                    "silero=Silero VAD(sherpa-onnx, threshold=0.5)",
             "vad_modes": modes,
             "frontends": frontends,
+            "text_fixes": [f["label"] for f in fixes],
+            "lexicon": args.lexicon,
+            "lexicon_terms": len(lex) if lex is not None else 0,
+            "vocab": {"path": args.vocab, "size": len(vocab)},
+            "normalize": NORMALIZE_VERSION,
             "frontends_note": (
                 "顺序固定为 VAD 裁剪 -> 降噪干湿混合 y=(1-w)*dry+w*denoised -> 归一化；"
                 "gtcrn=GTCRN（0.5 MB, Apache-2.0）/ dpdfnet=DPDFNet baseline"

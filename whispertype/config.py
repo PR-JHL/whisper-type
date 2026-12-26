@@ -43,6 +43,11 @@ class Config:
     paste_threshold: int = 24  # 超过这么多字用剪贴板粘贴，更快
     hud: bool = True
 
+    # 文本侧（S3）：个人词表同音纠错 + LLM 兜底
+    text_fix: str = "exact"  # off / exact（只改精确同音）/ fuzzy（含近音，易误伤）
+    lexicon_path: str = ""  # 个人词库路径；空 = ~/.whispertype/lexicon.json
+    llm_guard: bool = True  # LLM 修正只许同音替换、不许增删信息（低信噪比更严）
+
     # 可选 LLM 后处理（修同音字/补标点）
     llm_enabled: bool = False
     llm_base_url: str = "https://api.deepseek.com"

@@ -93,3 +93,27 @@ def is_hallucination(text: str, audio_seconds: float) -> bool:
 
 def strip_punct(s: str) -> str:
     return re.sub(r"[\s，。！？、；：,.!?;:（）()“”\"'‘’—-]", "", s or "")
+
+
+def apply_text_fix(text: str, cfg) -> str:  # noqa: ANN001
+    """个人词表同音纠错（S3）。cfg.text_fix：off / exact / fuzzy。
+
+    只做等长替换，不增删字符；词库为空或读不到时原样返回（零成本、可离线）。
+    """
+    mode = (getattr(cfg, "text_fix", "off") or "off").strip().lower()
+    if not text or mode in ("off", "", "none"):
+        return text
+    if mode not in ("exact", "fuzzy"):
+        return text
+    from . import lexicon
+
+    path = getattr(cfg, "lexicon_path", "") or lexicon.default_path()
+    lex = lexicon.load_cached(path)
+    if not len(lex):
+        return text
+    out, _ = lex.correct(
+        text,
+        min_score=1.01 if mode == "exact" else 0.5,
+        allow_fuzzy=(mode == "fuzzy"),
+    )
+    return out

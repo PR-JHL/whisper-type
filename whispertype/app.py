@@ -11,7 +11,7 @@ from . import audio, llm, vad
 from .audio import Recorder
 from .config import Config
 from .inject import type_text
-from .textproc import clean, is_hallucination, prompt_echo
+from .textproc import apply_text_fix, clean, is_hallucination, prompt_echo
 
 
 @dataclass
@@ -95,8 +95,11 @@ class Controller:
             text = clean(res.text)
             if is_hallucination(text, res.duration) or prompt_echo(text, self.cfg.initial_prompt):
                 text = ""
-            elif text and self.cfg.llm_enabled and llm.available(self.cfg):
-                text = llm.correct(text, self.cfg)
+            elif text:
+                text = apply_text_fix(text, self.cfg)
+            if text and self.cfg.llm_enabled and llm.available(self.cfg):
+                # 低信噪比下收紧护栏：只接受同音替换，避免把漏字补成幻觉
+                text = llm.correct(text, self.cfg, strict=vad.estimate_snr_db(x, audio.TARGET_SR) <= 10.0)
             if text and self.cfg.inject:
                 type_text(text, self.cfg.paste_threshold)
             self._last_text = text

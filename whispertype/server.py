@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlparse
 from . import audio, vad
 from .asr import ASR, make_asr
 from .config import Config
-from .textproc import clean, is_hallucination, prompt_echo
+from .textproc import apply_text_fix, clean, is_hallucination, prompt_echo
 
 STATE: dict = {"asr": None, "cfg": None, "started": time.time()}
 LOCK = threading.Lock()
@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
             text = clean(res.text)
             if is_hallucination(text, res.duration) or prompt_echo(text, cfg.initial_prompt):
                 text = ""
+            else:
+                text = apply_text_fix(text, cfg)
             log_line(
                 f"  -> ok {res.duration:.2f}s / {elapsed:.2f}s text={json.dumps(text, ensure_ascii=False)}"
             )
