@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0f1116">
+<meta name="format-detection" content="telephone=no">
+<title>气声采集 · 手机 / 电脑录音</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f1116'/%3E%3Cpath d='M16 7a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0v-7a3 3 0 0 1 3-3z' fill='%234fc3f7'/%3E%3Cpath d='M10 16v1a6 6 0 0 0 12 0v-1' stroke='%234fc3f7' stroke-width='2' fill='none'/%3E%3Cpath d='M16 23v3' stroke='%234fc3f7' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-main">
+    <h1>气声采集</h1>
+    <p class="sub">同一链接手机 / 电脑都能录 · 录音只在本机浏览器，不上传</p>
+  </div>
+  <span class="badge" id="modeBadge">就绪</span>
+</header>
+
+<div id="banners" class="banners"></div>
+
+<main>
+  <section class="card" id="recordCard">
+    <div class="prog"><i id="barW"></i></div>
+    <div class="counts" id="counts">气声 0/0 · 标准音 0/0</div>
+
+    <div class="mode-tabs" id="modeTabs" role="tablist"></div>
+
+    <div class="sentence-meta">
+      <span id="sPos">1 / 50</span>
+      <span id="sCat"></span>
+    </div>
+    <div class="sentence" id="sText">…</div>
+    <div class="hint" id="sHint"></div>
+
+    <div class="meter-wrap">
+      <canvas id="meter" height="46"></canvas>
+      <div class="meter-legend"><span>-60 dB</span><span>过轻 -45</span><span>削波 0</span></div>
+    </div>
+
+    <div class="live">
+      <span class="timer" id="timer">0.0 s</span>
+      <span class="live-tag" id="liveTag">待录</span>
+    </div>
+
+    <button class="rec" id="recBtn">● 开始录音</button>
+
+    <div class="row four">
+      <button id="playBtn" disabled>试听</button>
+      <button id="prevBtn">上一句</button>
+      <button id="nextBtn">下一句 →</button>
+      <button id="skipBtn">跳过</button>
+    </div>
+
+    <div class="status" id="status"></div>
+    <div class="mic-line" id="micInfo"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <h2>进度总览</h2>
+      <label class="check"><input type="checkbox" id="onlyPending"> 只看未录</label>
+    </div>
+    <div class="list-head">
+      <span>句</span><span>文本</span><span>气声</span><span>标准音</span>
+    </div>
+    <div class="list" id="listBody"></div>
+    <p class="note" id="listSummary"></p>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>导出</h2></div>
+    <p class="note">
+      导出 <code>ZIP</code>（含 16 kHz 单声道 WAV + <code>manifest.csv</code>），解压后把整个目录放到仓库根，
+      就能直接跑评测。<strong class="warn">录完立刻导出</strong>：iOS 会在长期不访问后清掉网站数据。
+    </p>
+    <label class="field">
+      <span>导出目录名</span>
+      <input id="zipRoot" value="bench-real" spellcheck="false" autocapitalize="off">
+    </label>
+    <div class="note" id="exportSummary"></div>
+    <div class="row">
+      <button class="primary" id="exportBtn">导出 ZIP</button>
+      <button id="shareBtn" hidden>保存到「文件」</button>
+    </div>
+    <div class="status" id="exportInfo"></div>
+    <hr>
+    <div class="row">
+      <button id="noiseBtn">录 5 秒环境噪声</button>
+    </div>
+    <div class="status" id="noiseStatus">未录 noise.wav（评测时用来估噪声底，可选）</div>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>句子清单</h2></div>
+    <p class="note">
+      内置 50 句与 <code>data/bench_zh.tsv</code> 完全一致（编号 001–050，四类各若干）。
+      也可以粘贴 / 导入自己的句子，一行一句；支持 <code>id\t类别\t文本</code> 或 <code>id,类别,文本</code>。
+    </p>
+    <textarea id="custText" rows="5" placeholder="粘贴自定义句子，一行一句…"></textarea>
+    <div class="row">
+      <button id="custApply">应用文本</button>
+      <label class="file-btn">导入文件<input type="file" id="custFile" accept=".txt,.tsv,.csv,.json,text/plain"></label>
+      <button id="custReset">恢复内置 50 句</button>
+    </div>
+    <div class="status" id="custStatus"></div>
+
+    <hr>
+    <label class="check"><input type="checkbox" id="keepRaw"> 同时保留原始采样率 WAV（raw/ 子目录，不参与评测）</label>
+    <label class="field">
+      <span>录完自动跳转</span>
+      <select id="autoNext">
+        <option value="pair">同一句的另一种（气声 ⇄ 标准音）</option>
+        <option value="same">下一句，保持当前模式</option>
+        <option value="none">不跳转</option>
+      </select>
+    </label>
+    <hr>
+    <div class="status" id="storageInfo"></div>
+    <div class="row">
+      <button class="danger" id="clearBtn">清空本机录音</button>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <p>whisper-type · tools/recorder · 纯静态页面，无 127.0.0.1 依赖</p>
+    <p>录音文件只写浏览器本地存储；页面不发起任何上传请求。</p>
+  </footer>
+</main>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -103,6 +103,10 @@ DSH 自带语音输入链路，我们只补了一个本地 provider `whisper-loc
 **真机测试怎么录**（气声 / 低声 / 正常三种模式）：见 [docs/测试方案.md](docs/测试方案.md)，
 手机端录音页 `docs/record_phone.html`，录完用 `python tools/import_recordings.py --src <目录>` 整理。
 
+也可以直接用 **`tools/recorder/`**：纯静态录音页，部署到 HTTPS 后手机和电脑打开同一链接录音，
+每句录「气声 + 标准音」两遍、刷新可续录，一键导出 ZIP（16 kHz 单声道 WAV + `manifest.csv`），
+解压到仓库根就能跑 `benchmark.py`。部署与验证说明见 [tools/recorder/README.md](tools/recorder/README.md)。
+
 不用等录音也能跑回归：用百炼的 TTS 造「气声」，当天就能测。
 
 ```bash
@@ -194,11 +198,11 @@ whispertype/
 tests/         29 个单元测试（+1 个需模型的集成测试，默认跳过）
 tools/         录音/评测/实验：benchmark、synth_whisper（合成气声）、synth_calibrated（用真实
                录音校准）、import_recordings（手机录音导入）、make_record_page（生成手机录音页）、
-               compare_modes（结果汇总）、exp_*（预处理/裁剪/级联/LLM 纠错实验）
+               compare_modes（结果汇总）、recorder（纯静态手机/电脑录音页）、exp_*（预处理/裁剪/级联/LLM 纠错实验）
 docs/          测试方案、引擎对比、合成气声评测、信号处理/模型级联实验、DSH 接入、需求梳理
 ```
 
-`bench-synth*/`、`bench-modes-*/` 是本地生成/录制的产物（可重生成，不进仓库）。
+`bench-synth*/`、`bench-modes-*/`、`bench-real/` 是本地生成/录制的产物（可重生成，不进仓库）。
 
 ## 9. 隐私
 
